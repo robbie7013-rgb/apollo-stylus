@@ -1,0 +1,65 @@
+name: Build Apollo stylus installer
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ClassicOldSong/Apollo
+          ref: v0.4.6
+          submodules: recursive
+          path: apollo
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-nodejs
+            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-nlohmann_json
+      - name: Apply patch
+        shell: msys2 {0}
+        run: cd apollo && git apply --ignore-whitespace ../apollo-stylus.patch
+      - name: Pressure engine tests
+        shell: msys2 {0}
+        run: |
+          cd apollo
+          g++ -std=c++23 -I. -x c++ tests/stylus/parity_main.cxx src/stylus.cpp -o /tmp/parity.exe
+          node tests/stylus/parity.mjs "$(cygpath -w /tmp/parity.exe)"
+      - name: Build and package
+        shell: msys2 {0}
+        env:
+          BRANCH: stylus
+          BUILD_VERSION: 0.4.6-stylus.1
+        run: |
+          cd apollo
+          cmake -B build -G Ninja -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_DOCS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          ninja -C build
+          cpack -G NSIS --config ./build/CPackConfig.cmake
+          mkdir -p ../dist
+          installer=$(find . -name 'Apollo*.exe' -not -path '*/_CPack_Packages/*' | head -1)
+          test -n "$installer"
+          cp "$installer" ../dist/Apollo-0.4.6-stylus.1.exe
+          sha256sum ../dist/*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Apollo-0.4.6-stylus.1
+          path: dist/
+          if-no-files-found: error
