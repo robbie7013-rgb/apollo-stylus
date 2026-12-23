@@ -13,11 +13,11 @@ index f3873305..8aeddf7b 100644
          "${CMAKE_SOURCE_DIR}/src/platform/common.h"
 diff --git a/docs/stylus_pen_pressure.md b/docs/stylus_pen_pressure.md
 new file mode 100644
-index 00000000..17ad1c13
+index 00000000..b8f9cb6c
 --- /dev/null
 +++ b/docs/stylus_pen_pressure.md
-@@ -0,0 +1,88 @@
-+# Apollo 0.4.6-stylus.1: Stylus & Pen Pressure
+@@ -0,0 +1,125 @@
++# Apollo 0.4.6-stylus.1: Stylus & Pen Pressure (with drawing control centre)
 +
 +**Status: source complete, Windows build and hardware NOT yet verified.**
 +
@@ -37,6 +37,7 @@ index 00000000..17ad1c13
 +| Sample rate | `coalescedTouches` is not read, so the extra Pencil samples between touch events are lost. Needs a client change. |
 +| Initial force | Later corrections to estimated force (`touchesEstimatedPropertiesUpdated`) are not handled. |
 +| Double-tap | No `UIPencilInteraction`, so it is not transmitted. |
++| Actions for double-tap | Would need a gesture handler in the client plus a way to send the chosen key or button. |
 +| Hover | Code exists, but as far as I know iPad Air 5 has no Pencil hover. |
 +| Palm rejection | Left to iPadOS. Fingers are sent separately as Windows touch. Test with your hand resting on the screen. |
 +| Network loss | Move events are sent unreliably, so a bad network can drop samples before Apollo sees them. |
@@ -48,17 +49,49 @@ index 00000000..17ad1c13
 +- Windows Ink only. No WinTab driver is provided.
 +- Apps see pressure in 1025 levels.
 +
++## Interface (phase 2)
++The curve maths, the `stylus_*` keys and pressure delivery are unchanged. Sections:
++
++| Section | What it does |
++|---|---|
++| Overview | Live output, tilt, sample rate, host processing time, pressure chart, capability table |
++| Apple Pencil | Capability table, tilt/azimuth dial, tilt switches, touch counters |
++| Pressure & Curves | Presets, draggable points, numeric values, undo, range sliders, smooth or straight interpolation |
++| Drawing Experience | Off/Low/Medium/High/Custom pressure smoothing, adaptive option |
++| Performance | Pen sample rate, longest gap, processing time, pressure jumps |
++| Calibration | Records a light and a firm stroke, suggests curve, full-pressure point and threshold |
++| Test Canvas | Draws with pen events only; per-stroke range, variation, largest jump, tilt range |
++| Advanced | Revert to saved, restore defaults, raw readings, diagnostics export |
++
++Profiles (create, rename, duplicate, delete, export, import, four starters) are stored URL-encoded in
++`stylus_profiles`. They persist after **Save**, like every other setting.
++
++Capability states describe what has arrived from the client: **Not detected** (nothing received),
++**Supported** (seen earlier), **Active** (seen in the last 2 seconds), **Requires client modification**.
++
++Differences from Procreate: Procreate has a global curve and per-brush curves. This is a global curve only;
++brush size and opacity dynamics and stroke stabilization stay in Photoshop.
++
++## Not done
++- Double-tap actions, hover, Pencil coalesced samples: need a modified Moonlight iOS app (or different hardware).
++- Video FPS, frame time, network latency, jitter, packet loss: not collected. Use Moonlight's statistics overlay.
++- Dropped pen events: cannot be counted, pen packets have no sequence number.
++- Latency shown is host processing time only, not queue wait or end-to-end.
++- Separate interpolation per curve segment: only one setting for the whole curve.
++- Position stabilization: deliberately not added.
++
 +## Modified files
 +| File | Change |
 +|---|---|
-+| `src/stylus.h`, `src/stylus.cpp` | New: curve, limits, smoothing, tilt compensation, readings |
++| `src/stylus.h`, `src/stylus.cpp` | New: curve, limits, smoothing (fixed or adaptive), tilt compensation, readings, 256-sample history |
 +| `src/input.cpp` | Calls the engine for pen events; tilt switch; contact moves are no longer merged when queued |
 +| `src/platform/common.h` | `pressureProcessed` flag |
 +| `src/platform/windows/input.cpp` | Rounds processed pressure; keeps the pressure mask when the curve output is zero |
 +| `src/config.cpp` | Loads `stylus_*` keys from `sunshine.conf` |
++| `src/crypto.cpp` | Build fix for OpenSSL 4 |
 +| `src/confighttp.cpp` | `GET`/`POST /api/stylus` (same login as the rest of the web UI) |
 +| `cmake/compile_definitions/common.cmake` | Adds the new sources |
-+| `src_assets/common/assets/web/config.html`, `configs/tabs/Stylus.vue`, `stylus/*.js` | New settings tab |
++| `src_assets/common/assets/web/config.html`, `configs/tabs/Stylus.vue`, `stylus/*.js` | The settings tab (`model.js`: profiles, calibration, statistics; `style.js`: scoped look) |
 +| `tests/unit/test_stylus.cpp`, `tests/stylus/*` | Tests |
 +
 +Processing is **off by default**. With it off, pressure values are the same as stock Apollo.
@@ -77,8 +110,8 @@ index 00000000..17ad1c13
 +
 +## Setup
 +- Apollo web UI > Input: Native Pen/Touch Support and mouse input enabled.
-+- Stylus & Pen Pressure: choose **Soft**, press **Apply now**, draw, then lower **Full pressure at**
-+  (try 60-70%) if you still press too hard. Press **Save** to keep it.
++- Stylus & Pen Pressure > Calibration: record a light and a firm stroke and use the suggestion, or choose
++  **Soft** under Pressure & Curves and lower **Full pressure at** (try 60-70%). Press **Save** to keep it.
 +- Photoshop uses Windows Ink here: leave any "Use WinTab" preference off and remove
 +  `UseSystemStylus 0` from `PSUserConfig.txt` if you ever added it.
 +- Brush Settings: Shape Dynamics > Size Jitter > Control: Pen Pressure; Transfer > Opacity Jitter > Control: Pen Pressure.
@@ -86,17 +119,20 @@ index 00000000..17ad1c13
 +## Test report
 +| Verified here (Linux, no Windows or iPad) | Result |
 +|---|---|
-+| Engine unit tests (12), with AddressSanitizer and UBSan | Pass |
-+| Web graph math vs C++ (32,032 samples) | Pass, worst difference under 0.000001 |
-+| Processing cost (10 million events, this server's CPU) | About 90 ns per event, 0 allocations |
-+| Editor in Chromium against a **mock** host, with **simulated** pen input | Pass |
-+| Source read of Apollo v0.4.6 and Moonlight iOS | Done |
++| Engine unit tests (15), with AddressSanitizer and UBSan | Pass |
++| Web graph math vs C++, smooth and straight (64,064 samples) | Pass, worst difference under 0.000001 |
++| Profile, calibration and statistics checks (Node) | Pass |
++| Syntax check of `input.cpp`, `config.cpp`, `confighttp.cpp` (g++ on Linux) | Pass |
++| Every section of the editor in Chromium, **mock** host and **simulated** pen: light, dark, 390 px wide | Pass |
++| Processing cost (10 million events, this server's CPU) | About 100 ns per event, 0 allocations |
 +
-+**Not verified:** compiling `input.cpp`, `config.cpp`, `confighttp.cpp` and the Windows backend; building the
-+Vue tab; the installer; iPad, Pencil, Photoshop or any drawing app; latency; long sessions; memory use of the full app.
++**Not verified:** the Windows build of this phase; the editor inside Apollo's own web page; the installer;
++iPad, Pencil, Photoshop or any drawing app; latency; long sessions; memory use of the full app.
 +
 +## Hardware checklist
-+- [ ] Test panel shows "Stylus input detected: Yes" and tilt "Available"
++- [ ] Overview shows Apple Pencil, Pressure and Tilt as Active while drawing
++- [ ] Azimuth dial points the way the Pencil leans
++- [ ] Profiles survive Save and an Apollo restart
 +- [ ] Processing off: raw equals output
 +- [ ] Very light touch gives a visible stroke; firm press reaches 100% output
 +- [ ] Photoshop size and opacity dynamics respond; slow ramps have no steps
@@ -105,8 +141,9 @@ index 00000000..17ad1c13
 +- [ ] 30 minutes of drawing without lost pressure
 +- [ ] Settings survive Apollo restart, PC restart and reconnect
 +- [ ] Mouse, keyboard and finger touch still work
++- [ ] Video streaming behaves as before with the drawing page both open and closed
 diff --git a/src/config.cpp b/src/config.cpp
-index f30596d5..d0339f3e 100644
+index f30596d5..fd7e566e 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
 @@ -26,6 +26,7 @@
@@ -117,7 +154,7 @@ index f30596d5..d0339f3e 100644
  #include "video.h"
  #include "utility.h"
  
-@@ -1288,6 +1289,20 @@ namespace config {
+@@ -1288,6 +1289,25 @@ namespace config {
  
      bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
      bool_f(vars, "native_pen_touch", input.native_pen_touch);
@@ -134,12 +171,17 @@ index f30596d5..d0339f3e 100644
 +    int_between_f(vars, "stylus_smoothing", pen.smoothing, {0, 90});
 +    bool_f(vars, "stylus_tilt", pen.tilt);
 +    bool_f(vars, "stylus_undo_tilt_boost", pen.undo_tilt_boost);
++    string_restricted_f(vars, "stylus_interpolation", pen.interpolation, {"smooth"sv, "linear"sv});
++    bool_f(vars, "stylus_adaptive_smoothing", pen.adaptive_smoothing);
++    // Saved profiles are used only by the web UI; read it so it is not reported as unknown
++    std::string stylus_profiles;
++    string_f(vars, "stylus_profiles", stylus_profiles);
 +    stylus::configure(pen);
      bool_f(vars, "enable_input_only_mode", input.enable_input_only_mode);
  
      bool_f(vars, "hide_tray_controls", sunshine.hide_tray_controls);
 diff --git a/src/confighttp.cpp b/src/confighttp.cpp
-index e270dd76..29680562 100644
+index e270dd76..0ce8c834 100644
 --- a/src/confighttp.cpp
 +++ b/src/confighttp.cpp
 @@ -36,6 +36,7 @@
@@ -150,7 +192,7 @@ index e270dd76..29680562 100644
  #include "utility.h"
  #include "uuid.h"
  
-@@ -1077,6 +1078,80 @@ namespace confighttp {
+@@ -1077,6 +1078,98 @@ namespace confighttp {
      }
    }
  
@@ -163,7 +205,12 @@ index e270dd76..29680562 100644
 +      return;
 +    }
 +
-+    auto t = stylus::telemetry();
++    std::uint64_t after = 0;
++    auto query = request->parse_query_string();
++    if (auto it = query.find("after"); it != query.end()) {
++      after = std::strtoull(it->second.c_str(), nullptr, 10);
++    }
++    auto t = stylus::telemetry(after);
 +    nlohmann::json output_tree;
 +    output_tree["status"] = true;
 +    output_tree["events"] = t.events;
@@ -176,6 +223,17 @@ index e270dd76..29680562 100644
 +    output_tree["hover_seen"] = t.hover_seen;
 +    output_tree["tilt_deg"] = t.tilt_deg;
 +    output_tree["age_ms"] = t.age_ms;
++    output_tree["rotation_deg"] = t.rotation_deg;
++    output_tree["rate_hz"] = t.rate_hz;
++    output_tree["max_gap_ms"] = t.max_gap_ms;
++    output_tree["inject_us"] = t.inject_us;
++    output_tree["max_inject_us"] = t.max_inject_us;
++    output_tree["touches"] = t.touches;
++    output_tree["touches_during_pen"] = t.touches_during_pen;
++    auto &samples = output_tree["samples"] = nlohmann::json::array();
++    for (const auto &s : t.samples) {
++      samples.push_back({s.seq, s.stroke, s.t_us / 1000.0, s.raw, s.in, s.out, s.tilt_deg});
++    }
 +    send_response(response, output_tree);
 +  }
 +
@@ -214,6 +272,8 @@ index e270dd76..29680562 100644
 +      number("stylus_smoothing", pen.smoothing, 0, 90);
 +      flag("stylus_tilt", pen.tilt);
 +      flag("stylus_undo_tilt_boost", pen.undo_tilt_boost);
++      pen.interpolation = in.value("stylus_interpolation", pen.interpolation);
++      flag("stylus_adaptive_smoothing", pen.adaptive_smoothing);
 +      stylus::configure(pen);
 +      if (in.value("reset_telemetry", false)) {
 +        stylus::reset_telemetry();
@@ -231,7 +291,7 @@ index e270dd76..29680562 100644
    /**
     * @brief Upload a cover image.
     * @param response The HTTP response object.
-@@ -1543,6 +1618,8 @@ namespace confighttp {
+@@ -1543,6 +1636,8 @@ namespace confighttp {
      server.resource["^/api/config$"]["POST"] = saveConfig;
      server.resource["^/api/configLocale$"]["GET"] = getLocale;
      server.resource["^/api/restart$"]["POST"] = restart;
@@ -270,7 +330,7 @@ index 0f7fbe2c..ed22be0f 100644
  
      return {pem(x509), pem(pkey)};
 diff --git a/src/input.cpp b/src/input.cpp
-index 6c03d0d3..8b78ee7d 100644
+index 6c03d0d3..2680884d 100644
 --- a/src/input.cpp
 +++ b/src/input.cpp
 @@ -25,6 +25,7 @@ extern "C" {
@@ -291,10 +351,26 @@ index 6c03d0d3..8b78ee7d 100644
      int32_t accumulated_vscroll_delta;
      int32_t accumulated_hscroll_delta;
    };
-@@ -967,17 +971,51 @@ namespace input {
+@@ -922,6 +926,10 @@ namespace input {
+       contact_area.second,
+     };
+ 
++    if (packet->eventType == LI_TOUCH_EVENT_DOWN) {
++      stylus::note_touch(input->pen_in_contact);
++    }
++
+     platf::touch_update(input->client_context.get(), abs_port, touch);
+   }
+ 
+@@ -967,20 +975,60 @@ namespace input {
        {abs_port.width / 65535.f, abs_port.height / 65535.f}
      );
  
++    auto received = std::chrono::steady_clock::now();
++    if (auto rotation = util::endian::little(packet->rotation); rotation != LI_ROT_UNKNOWN) {
++      stylus::note_rotation(rotation);
++    }
++
 +    // Track contact so that button-only events while touching are treated as contact
 +    stylus::phase_e phase = stylus::phase_e::end;
 +    switch (packet->eventType) {
@@ -345,7 +421,11 @@ index 6c03d0d3..8b78ee7d 100644
      };
  
      platf::pen_update(input->client_context.get(), abs_port, pen);
-@@ -1347,9 +1385,9 @@ namespace input {
++    stylus::note_injection(std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - received).count());
+   }
+ 
+   /**
+@@ -1347,9 +1395,9 @@ namespace input {
     * @return The status of the batching operation.
     */
    batch_result_e batch(PSS_PEN_PACKET dest, PSS_PEN_PACKET src) {
@@ -414,10 +494,10 @@ index 9d182c7f..db8bfa87 100644
        penInfo.pressure = 0;
 diff --git a/src/stylus.cpp b/src/stylus.cpp
 new file mode 100644
-index 00000000..0a755669
+index 00000000..f2418f9b
 --- /dev/null
 +++ b/src/stylus.cpp
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,307 @@
 +/**
 + * @file src/stylus.cpp
 + * @brief Pen pressure processing.
@@ -439,6 +519,9 @@ index 00000000..0a755669
 +    curve_t current_curve;
 +    telemetry_t stats;
 +    std::chrono::steady_clock::time_point last_event;
++    const auto epoch = std::chrono::steady_clock::now();
++    std::array<sample_t, HISTORY> history;
++    std::uint64_t seq = 0;
 +
 +    float unit(float v) {
 +      return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
@@ -487,11 +570,12 @@ index 00000000..0a755669
 +    }
 +  }  // namespace
 +
-+  curve_t make_curve(std::string_view preset, std::string_view custom_points) {
++  curve_t make_curve(std::string_view preset, std::string_view custom_points, std::string_view interpolation) {
 +    auto points = parse_points(preset == "custom" ? custom_points : preset_points(preset));
 +
 +    curve_t c;
 +    c.n = 1;
++    c.linear = interpolation == "linear";
 +    for (auto [x, y] : points) {
 +      if (c.n == MAX_POINTS - 1) {
 +        break;
@@ -548,6 +632,9 @@ index 00000000..0a755669
 +    }
 +    float h = x[i + 1] - x[i];
 +    float t = (in - x[i]) / h;
++    if (linear) {
++      return unit(y[i] + t * (y[i + 1] - y[i]));
++    }
 +    float t2 = t * t;
 +    float t3 = t2 * t;
 +    return unit((2 * t3 - 3 * t2 + 1) * y[i] + (t3 - 2 * t2 + t) * h * m[i] +
@@ -570,7 +657,7 @@ index 00000000..0a755669
 +  }
 +
 +  void configure(settings_t s) {
-+    auto curve = make_curve(s.preset, s.curve);
++    auto curve = make_curve(s.preset, s.curve, s.interpolation);
 +    std::lock_guard lg {lock};
 +    current = std::move(s);
 +    current_curve = curve;
@@ -613,8 +700,9 @@ index 00000000..0a755669
 +    }
 +
 +    float out = clamped;
++    float in = clamped;
 +    if (current.enabled) {
-+      float in = raw;
++      in = raw;
 +      if (current.undo_tilt_boost && tilt_deg > 0 && tilt_deg < 90) {
 +        in = raw * std::cos(tilt_deg * 3.14159265f / 180.0f);
 +      }
@@ -622,6 +710,10 @@ index 00000000..0a755669
 +      out = raw > 0 ? shape(current, current_curve, in) : 0;
 +
 +      float a = std::clamp(current.smoothing, 0, 90) / 100.0f;
++      if (current.adaptive_smoothing) {
++        // A change of 25% or more between samples is passed straight through
++        a *= std::max(0.0f, 1 - std::abs(out - filter.last) * 4);
++      }
 +      if (a > 0 && filter.in_stroke && out > 0) {
 +        out = a * filter.last + (1 - a) * out;
 +      }
@@ -631,6 +723,17 @@ index 00000000..0a755669
 +
 +    stats.raw = clamped;
 +    stats.out = out;
++
++    ++seq;
++    history[seq % HISTORY] = {
++      seq,
++      stats.strokes,
++      std::chrono::duration_cast<std::chrono::microseconds>(last_event - epoch).count(),
++      clamped,
++      unit(in),
++      out,
++      tilt_deg,
++    };
 +    stats.max_raw = std::max(stats.max_raw, clamped);
 +    if (clamped > 0 && (stats.min_contact_raw == 0 || clamped < stats.min_contact_raw)) {
 +      stats.min_contact_raw = clamped;
@@ -644,9 +747,50 @@ index 00000000..0a755669
 +    stats.hover_seen = true;
 +  }
 +
-+  telemetry_t telemetry() {
++  void note_rotation(int degrees) {
++    std::lock_guard lg {lock};
++    stats.rotation_deg = degrees;
++  }
++
++  void note_injection(float microseconds) {
++    std::lock_guard lg {lock};
++    stats.inject_us = microseconds;
++    stats.max_inject_us = std::max(stats.max_inject_us, microseconds);
++  }
++
++  void note_touch(bool pen_down) {
++    std::lock_guard lg {lock};
++    ++stats.touches;
++    if (pen_down) {
++      ++stats.touches_during_pen;
++    }
++  }
++
++  telemetry_t telemetry(std::uint64_t after_seq) {
 +    std::lock_guard lg {lock};
 +    auto t = stats;
++
++    // Rate and gaps are derived here, on the web thread, so the input path only stores samples
++    std::uint64_t first = seq > HISTORY ? seq - HISTORY + 1 : 1;
++    const auto &newest = history[seq % HISTORY];
++    std::size_t recent = 0;
++    std::int64_t oldest_recent = newest.t_us;
++    for (auto i = first; i <= seq; ++i) {
++      const auto &s = history[i % HISTORY];
++      if (i > first && s.stroke == history[(i - 1) % HISTORY].stroke) {
++        t.max_gap_ms = std::max(t.max_gap_ms, (s.t_us - history[(i - 1) % HISTORY].t_us) / 1000.0f);
++      }
++      if (s.stroke == newest.stroke && newest.t_us - s.t_us <= 1000000) {
++        ++recent;
++        oldest_recent = std::min(oldest_recent, s.t_us);
++      }
++      if (i > after_seq) {
++        t.samples.push_back(s);
++      }
++    }
++    if (recent > 1 && newest.t_us > oldest_recent) {
++      t.rate_hz = (recent - 1) * 1e6f / (newest.t_us - oldest_recent);
++    }
 +    if (t.events) {
 +      t.age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_event).count();
 +    }
@@ -656,15 +800,17 @@ index 00000000..0a755669
 +  void reset_telemetry() {
 +    std::lock_guard lg {lock};
 +    stats = {};
++    history = {};
++    seq = 0;
 +  }
 +
 +}  // namespace stylus
 diff --git a/src/stylus.h b/src/stylus.h
 new file mode 100644
-index 00000000..a51f866d
+index 00000000..2037d0ac
 --- /dev/null
 +++ b/src/stylus.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,122 @@
 +/**
 + * @file src/stylus.h
 + * @brief Pen pressure processing. Standard library only, so it can be unit tested on any platform.
@@ -676,6 +822,7 @@ index 00000000..a51f866d
 +#include <cstdint>
 +#include <string>
 +#include <string_view>
++#include <vector>
 +
 +namespace stylus {
 +  constexpr std::size_t MAX_POINTS = 16;  ///< Includes the fixed (0,0) and (1,1) endpoints
@@ -693,6 +840,8 @@ index 00000000..a51f866d
 +    int smoothing = 0;  ///< 0..90
 +    bool tilt = true;  ///< Forward tilt to the OS
 +    bool undo_tilt_boost = false;  ///< Reverse Moonlight iOS's force / sin(altitude)
++    std::string interpolation = "smooth";  ///< "smooth" (monotone cubic) or "linear" segments
++    bool adaptive_smoothing = false;  ///< Smooth less when pressure is changing quickly
 +  };
 +
 +  /// Precomputed monotone cubic curve. No allocation when evaluated.
@@ -701,11 +850,12 @@ index 00000000..a51f866d
 +    std::array<float, MAX_POINTS> y {0, 1};
 +    std::array<float, MAX_POINTS> m {1, 1};
 +    std::size_t n = 2;
++    bool linear = false;
 +
 +    float eval(float in) const;
 +  };
 +
-+  curve_t make_curve(std::string_view preset, std::string_view custom_points);
++  curve_t make_curve(std::string_view preset, std::string_view custom_points, std::string_view interpolation = "smooth");
 +
 +  /// Full static transfer function (everything except smoothing and tilt compensation)
 +  float shape(const settings_t &s, const curve_t &curve, float raw);
@@ -742,6 +892,18 @@ index 00000000..a51f866d
 +
 +  bool tilt_enabled();
 +
++  constexpr std::size_t HISTORY = 256;
++
++  struct sample_t {
++    std::uint64_t seq = 0;
++    std::uint64_t stroke = 0;
++    std::int64_t t_us = 0;  ///< Host arrival time, not a Pencil timestamp
++    float raw = 0;
++    float in = 0;  ///< Curve input, after tilt compensation
++    float out = 0;
++    int tilt_deg = -1;
++  };
++
 +  /// What actually arrived from the client, for the web UI's test panel
 +  struct telemetry_t {
 +    std::uint64_t events = 0;
@@ -754,9 +916,21 @@ index 00000000..a51f866d
 +    bool hover_seen = false;
 +    int tilt_deg = -1;
 +    std::int64_t age_ms = -1;  ///< since the last pen event, -1 if none
++    int rotation_deg = -1;  ///< Pencil azimuth as sent by the client
++    float rate_hz = 0;  ///< Contact samples per second over the last second of the stroke
++    float max_gap_ms = 0;  ///< Longest pause between samples inside a stroke
++    float inject_us = 0;  ///< Host time to process and inject the last pen event
++    float max_inject_us = 0;
++    std::uint64_t touches = 0;  ///< Finger or palm touches received
++    std::uint64_t touches_during_pen = 0;  ///< ...of which while the pen was down
++    std::vector<sample_t> samples;  ///< Contact samples newer than the requested sequence number
 +  };
 +
-+  telemetry_t telemetry();
++  void note_rotation(int degrees);
++  void note_injection(float microseconds);
++  void note_touch(bool pen_down);
++
++  telemetry_t telemetry(std::uint64_t after_seq = 0);
 +  void reset_telemetry();
 +}  // namespace stylus
 diff --git a/src_assets/common/assets/web/config.html b/src_assets/common/assets/web/config.html
@@ -832,12 +1006,177 @@ index 00000000..886a245c
 +    <div ref="root"></div>
 +  </div>
 +</template>
+diff --git a/src_assets/common/assets/web/stylus/model.js b/src_assets/common/assets/web/stylus/model.js
+new file mode 100644
+index 00000000..0211842e
+--- /dev/null
++++ b/src_assets/common/assets/web/stylus/model.js
+@@ -0,0 +1,115 @@
++// Settings, profiles, statistics and calibration. No DOM, so it can be tested with plain Node.
++import { makeCurve, shape } from './stylusCurve.js'
++
++export const DEFAULTS = {
++  stylus_pressure_enabled: 'disabled',
++  stylus_preset: 'linear',
++  stylus_curve: '',
++  stylus_interpolation: 'smooth',
++  stylus_sensitivity: 0,
++  stylus_min_pressure: 0,
++  stylus_max_pressure: 100,
++  stylus_dead_zone: 0,
++  stylus_full_pressure_at: 100,
++  stylus_smoothing: 0,
++  stylus_adaptive_smoothing: 'disabled',
++  stylus_tilt: 'enabled',
++  stylus_undo_tilt_boost: 'disabled',
++  stylus_profiles: '',
++}
++export const SETTING_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'stylus_profiles')
++export const SMOOTHING_LEVELS = { Off: 0, Low: 20, Medium: 40, High: 65 }
++
++// Only known keys, with the right types. Used for anything loaded or imported.
++export function clean(source = {}) {
++  const out = {}
++  for (const k of SETTING_KEYS) {
++    const fallback = DEFAULTS[k]
++    const v = source[k] ?? fallback
++    if (typeof fallback === 'number') out[k] = Number.isFinite(Number(v)) ? Math.round(Number(v)) : fallback
++    else out[k] = String(v).slice(0, 600)
++  }
++  return out
++}
++
++export const STARTERS = [
++  { name: 'Procreate-style soft', settings: clean({ stylus_pressure_enabled: 'enabled', stylus_preset: 'soft', stylus_full_pressure_at: 75 }) },
++  { name: 'Photoshop illustration', settings: clean({ stylus_pressure_enabled: 'enabled', stylus_preset: 'soft', stylus_full_pressure_at: 70 }) },
++  { name: 'Photoshop line art', settings: clean({ stylus_pressure_enabled: 'enabled', stylus_preset: 'linear', stylus_full_pressure_at: 70, stylus_smoothing: 20, stylus_adaptive_smoothing: 'enabled' }) },
++  { name: 'Precision inking', settings: clean({ stylus_pressure_enabled: 'enabled', stylus_preset: 'precision', stylus_full_pressure_at: 80, stylus_smoothing: 20, stylus_adaptive_smoothing: 'enabled' }) },
++]
++
++// Stored URL-encoded: sunshine.conf treats '#' as a comment and is line based
++export function encodeProfiles(list) {
++  return list.length ? encodeURIComponent(JSON.stringify(list)) : ''
++}
++
++export function parseProfiles(text) {
++  try {
++    const data = JSON.parse(String(text || '').startsWith('[') ? text : decodeURIComponent(text || '') || '[]')
++    return (Array.isArray(data) ? data : [])
++      .filter((p) => p && typeof p.name === 'string' && p.name.trim() && typeof p.settings === 'object')
++      .map((p) => ({ name: p.name.trim().slice(0, 60), settings: clean(p.settings) }))
++  } catch {
++    return []
++  }
++}
++
++export function uniqueName(list, wanted) {
++  const base = String(wanted || '').trim().slice(0, 55) || 'Profile'
++  let name = base
++  for (let i = 2; list.some((p) => p.name === name); i++) name = `${base} ${i}`
++  return name
++}
++
++export const sameSettings = (a, b) => SETTING_KEYS.every((k) => String(clean(a)[k]) === String(clean(b)[k]))
++
++export function percentile(values, p) {
++  if (!values.length) return 0
++  const sorted = [...values].sort((a, b) => a - b)
++  return sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))]
++}
++
++export function strokeStats(samples) {
++  if (!samples.length) return null
++  const outs = samples.map((s) => s.out)
++  const mean = outs.reduce((a, b) => a + b, 0) / outs.length
++  const sd = Math.sqrt(outs.reduce((a, b) => a + (b - mean) ** 2, 0) / outs.length)
++  let step = 0
++  for (let i = 1; i < outs.length; i++) step = Math.max(step, Math.abs(outs[i] - outs[i - 1]))
++  const tilts = samples.map((s) => s.tilt).filter((t) => t >= 0)
++  return {
++    count: samples.length,
++    min: Math.min(...outs),
++    max: Math.max(...outs),
++    mean,
++    sd,
++    step,
++    seconds: (samples[samples.length - 1].t - samples[0].t) / 1000,
++    tiltMin: tilts.length ? Math.min(...tilts) : -1,
++    tiltMax: tilts.length ? Math.max(...tilts) : -1,
++  }
++}
++
++/**
++ * Recommend settings from a light stroke and a comfortably firm stroke (raw pressures).
++ * Only changes how raw values are mapped; raw input is never altered.
++ */
++export function recommend(lightRaw, firmRaw) {
++  const light = percentile(lightRaw.filter((v) => v > 0), 0.25)
++  const firm = percentile(firmRaw.filter((v) => v > 0), 0.9)
++  if (!(light > 0) || !(firm >= light * 1.5)) {
++    return { ok: false, light, firm, reason: 'The firm stroke must be clearly stronger than the light one. Please record both again.' }
++  }
++  const settings = clean({
++    stylus_pressure_enabled: 'enabled',
++    stylus_full_pressure_at: Math.min(100, Math.max(10, Math.ceil(firm * 100))),
++    stylus_dead_zone: Math.min(5, Math.floor(light * 100 * 0.3)),
++  })
++  // Gentlest preset that still makes the light stroke reach 15% output
++  for (const preset of ['linear', 'soft', 'very_soft']) {
++    settings.stylus_preset = preset
++    if (shape(settings, makeCurve(preset, ''), light) >= 0.15) break
++  }
++  return { ok: true, light, firm, settings }
++}
+diff --git a/src_assets/common/assets/web/stylus/style.js b/src_assets/common/assets/web/stylus/style.js
+new file mode 100644
+index 00000000..0c34d1ff
+--- /dev/null
++++ b/src_assets/common/assets/web/stylus/style.js
+@@ -0,0 +1,38 @@
++// Scoped under .sx so the rest of Apollo's UI is untouched
++export default `
++.sx{--bg:#f2f2f7;--card:#fff;--ink:#1c1c1e;--mute:#6c6c70;--line:#d8d8dd;--acc:#0a6cdb;--ok:#1f8a4c;--warn:#a86400;--seg:#e9e9ee;
++  background:var(--bg);color:var(--ink);border-radius:18px;padding:16px;font-size:14px;display:grid;grid-template-columns:200px minmax(0,1fr);gap:16px}
++[data-bs-theme=dark] .sx{--bg:#000;--card:#1c1c1e;--ink:#f2f2f7;--mute:#9a9aa0;--line:#38383a;--acc:#4ba3ff;--ok:#4cd07d;--warn:#ffb340;--seg:#2c2c2e}
++.sx .top{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
++.sx .pill{display:inline-flex;align-items:center;gap:6px;background:var(--card);border-radius:99px;padding:6px 12px}
++.sx .dot{width:8px;height:8px;border-radius:50%;background:var(--mute)} .sx .dot.on{background:var(--ok)}
++.sx nav{display:flex;flex-direction:column;gap:2px;align-self:start;position:sticky;top:8px}
++.sx nav button{border:0;background:none;color:inherit;text-align:left;border-radius:10px;padding:9px 12px;display:flex;gap:10px;align-items:center;white-space:nowrap}
++.sx nav button[aria-selected=true]{background:var(--acc);color:#fff}
++.sx .card2{background:var(--card);border-radius:14px;padding:14px 16px;margin-bottom:14px}
++.sx h6{font-weight:600;margin:0 0 10px;font-size:15px}
++.sx .row2{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
++.sx h6 + .row2{border-top:0}
++.sx .help{color:var(--mute);font-size:12px;margin:2px 0 6px}
++.sx .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px}
++.sx .tile{background:var(--card);border-radius:14px;padding:12px} .sx .tile b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
++.sx .seg{display:inline-flex;flex-wrap:wrap;background:var(--seg);border-radius:10px;padding:2px;gap:2px;margin-bottom:8px}
++.sx .seg button{border:0;background:none;color:inherit;border-radius:8px;padding:5px 12px}
++.sx .seg button[aria-pressed=true]{background:var(--card);box-shadow:0 1px 3px #0003;font-weight:600}
++.sx .btn2{border:0;background:var(--seg);color:var(--acc);border-radius:10px;padding:7px 14px;margin:0 6px 6px 0;font-weight:500}
++.sx .btn2.main{background:var(--acc);color:#fff} .sx .btn2:disabled{opacity:.4}
++.sx input[type=range]{width:100%;accent-color:var(--acc)}
++.sx input[type=number],.sx input[type=text],.sx select{background:var(--card);color:inherit;border:1px solid var(--line);border-radius:8px;padding:5px 8px}
++.sx input[type=number]{width:74px}
++.sx .switch{appearance:none;width:42px;height:26px;border-radius:99px;background:var(--line);position:relative;transition:background .2s;flex:none;cursor:pointer}
++.sx .switch::after{content:'';position:absolute;top:2px;left:2px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0004;transition:left .2s}
++.sx .switch:checked{background:var(--ok)} .sx .switch:checked::after{left:18px}
++.sx table{width:100%} .sx td,.sx th{padding:6px 4px;border-top:1px solid var(--line);text-align:left;font-variant-numeric:tabular-nums;font-weight:400}
++.sx th{color:var(--mute)}
++.sx .state{font-weight:600} .sx .state[data-s=Active],.sx .state[data-s=Supported]{color:var(--ok)} .sx .state[data-s^=Requires]{color:var(--warn)} .sx .state[data-s^=Not],.sx .state[data-s=Unsupported]{color:var(--mute)}
++.sx canvas{width:100%;display:block;border-radius:12px;border:1px solid var(--line)}
++.sx .graph{max-width:520px;margin:auto} .sx .graph.big{max-width:860px}
++.sx details summary{cursor:pointer;font-weight:600}
++@media (max-width:760px){.sx{grid-template-columns:minmax(0,1fr);padding:10px}.sx nav{flex-direction:row;overflow-x:auto;position:static}}
++@media (prefers-reduced-motion:reduce){.sx *{transition:none!important}}
++`
 diff --git a/src_assets/common/assets/web/stylus/stylusCurve.js b/src_assets/common/assets/web/stylus/stylusCurve.js
 new file mode 100644
-index 00000000..4fc2bdaf
+index 00000000..f58bdae5
 --- /dev/null
 +++ b/src_assets/common/assets/web/stylus/stylusCurve.js
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,86 @@
 +// Mirror of src/stylus.cpp so the graph shows exactly what the host computes.
 +export const PRESET_POINTS = {
 +  linear: '',
@@ -858,7 +1197,7 @@ index 00000000..4fc2bdaf
 +    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
 +}
 +
-+export function makeCurve(preset, custom) {
++export function makeCurve(preset, custom, interpolation = 'smooth') {
 +  const pts = parsePoints(preset === 'custom' ? custom : PRESET_POINTS[preset])
 +  const x = [0]
 +  const y = [0]
@@ -891,10 +1230,10 @@ index 00000000..4fc2bdaf
 +      m[i + 1] = t * b * d[i]
 +    }
 +  }
-+  return { x, y, m }
++  return { x, y, m, linear: interpolation === 'linear' }
 +}
 +
-+export function evalCurve({ x, y, m }, input) {
++export function evalCurve({ x, y, m, linear }, input) {
 +  const v = unit(input)
 +  if (v <= 0) return 0
 +  if (v >= 1) return 1
@@ -902,6 +1241,7 @@ index 00000000..4fc2bdaf
 +  while (i + 2 < x.length && v > x[i + 1]) i++
 +  const h = x[i + 1] - x[i]
 +  const t = (v - x[i]) / h
++  if (linear) return unit(y[i] + t * (y[i + 1] - y[i]))
 +  const t2 = t * t
 +  const t3 = t2 * t
 +  return unit((2 * t3 - 3 * t2 + 1) * y[i] + (t3 - 2 * t2 + t) * h * m[i] +
@@ -925,374 +1265,767 @@ index 00000000..4fc2bdaf
 +}
 diff --git a/src_assets/common/assets/web/stylus/stylusEditor.js b/src_assets/common/assets/web/stylus/stylusEditor.js
 new file mode 100644
-index 00000000..4a045898
+index 00000000..3565e32f
 --- /dev/null
 +++ b/src_assets/common/assets/web/stylus/stylusEditor.js
-@@ -0,0 +1,361 @@
-+// Framework-free editor so it can be tested on its own. `config` is mutated in place,
-+// which lets the page's normal Save button persist it.
+@@ -0,0 +1,723 @@
++// Framework-free drawing control centre. `config` is mutated in place so the page's Save button persists it.
 +import { PRESET_POINTS, MAX_POINTS, parsePoints, makeCurve, evalCurve, limits, shape } from './stylusCurve.js'
++import { DEFAULTS, SETTING_KEYS, SMOOTHING_LEVELS, STARTERS, clean, parseProfiles, encodeProfiles, uniqueName, sameSettings, strokeStats, recommend } from './model.js'
++import CSS from './style.js'
 +
-+export const DEFAULTS = {
-+  stylus_pressure_enabled: 'disabled',
-+  stylus_preset: 'linear',
-+  stylus_curve: '',
-+  stylus_sensitivity: 0,
-+  stylus_min_pressure: 0,
-+  stylus_max_pressure: 100,
-+  stylus_dead_zone: 0,
-+  stylus_full_pressure_at: 100,
-+  stylus_smoothing: 0,
-+  stylus_tilt: 'enabled',
-+  stylus_undo_tilt_boost: 'disabled',
-+}
++export { DEFAULTS }
 +
-+const PRESET_NAMES = { linear: 'Linear', soft: 'Soft', very_soft: 'Very Soft', firm: 'Firm', precision: 'Precision', custom: 'Custom' }
-+const SLIDERS = [
-+  ['stylus_full_pressure_at', 'Full pressure at', 10, 100, '%', 'Physical pressure that already counts as 100%. Lower it to avoid pressing hard.'],
-+  ['stylus_sensitivity', 'Sensitivity', -100, 100, '', 'Positive values make light touches stronger.'],
-+  ['stylus_min_pressure', 'Minimum output', 0, 100, '%', 'Output while barely touching.'],
-+  ['stylus_max_pressure', 'Maximum output', 0, 100, '%', 'Highest pressure sent to Windows.'],
-+  ['stylus_dead_zone', 'Dead zone', 0, 50, '%', 'Physical pressure ignored at the bottom of the range.'],
-+  ['stylus_smoothing', 'Smoothing', 0, 90, '%', '0 is off. Higher values steady the pressure but add lag.'],
-+]
-+const TOGGLES = [
-+  ['stylus_tilt', 'Send Pencil tilt to Windows', ''],
-+  ['stylus_undo_tilt_boost', 'Undo Moonlight iOS tilt boost', 'Moonlight for iPad raises pressure when the Pencil leans. Turn on to use the force the Pencil reports instead. Leave off for other clients.'],
-+]
-+
-+const SVG = 'http://www.w3.org/2000/svg'
-+const SIZE = 320
-+const PAD = 34
-+
++const SVG_TAGS = new Set(['svg', 'path', 'line', 'circle', 'text', 'g'])
 +function el(tag, attrs = {}, ...children) {
-+  const svg = ['svg', 'path', 'line', 'circle', 'rect', 'text'].includes(tag)
-+  const node = svg ? document.createElementNS(SVG, tag) : document.createElement(tag)
-+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v)
-+  node.append(...children)
++  const node = SVG_TAGS.has(tag) ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag)
++  for (const [k, v] of Object.entries(attrs)) {
++    if (k.startsWith('on')) node.addEventListener(k.slice(2), v)
++    else node.setAttribute(k, v)
++  }
++  node.append(...children.filter((c) => c !== null && c !== undefined))
 +  return node
 +}
-+const px = (x) => PAD + x * SIZE
-+const py = (y) => PAD + (1 - y) * SIZE
++const card = (title, ...children) => el('div', { class: 'card2' }, title ? el('h6', {}, title) : null, ...children)
++const help = (text) => el('div', { class: 'help' }, text)
++const button = (label, onclick, extra = '') => el('button', { type: 'button', class: `btn2 ${extra}`, 'data-action': label, onclick }, label)
 +const pct = (v) => `${(v * 100).toFixed(1)}%`
 +const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
++const setText = (node, text) => { if (node.textContent !== text) node.textContent = text }
 +
-+export function mountStylusEditor(root, config, { fetchFn = (...a) => fetch(...a), pollMs = 150 } = {}) {
-+  for (const [k, v] of Object.entries(DEFAULTS)) config[k] ??= v
-+  let saved = Object.fromEntries(Object.keys(DEFAULTS).map((k) => [k, config[k]]))
-+  let selected = -1
-+  let dragging = -1
-+  let live = null
-+  let timer = null
-+  let stopped = false
-+  const controls = {}
++const SIZE = 320
++const PAD = 34
++const px = (x) => PAD + x * SIZE
++const py = (y) => PAD + (1 - y) * SIZE
 +
-+  const message = el('div', { class: 'form-text', role: 'status', 'data-test': 'message' })
-+  const say = (text) => { message.textContent = text }
-+
-+  // ---- settings controls
-+  const enabled = el('input', { type: 'checkbox', class: 'form-check-input', id: 'stylus_pressure_enabled' })
-+  enabled.addEventListener('change', () => set('stylus_pressure_enabled', enabled.checked ? 'enabled' : 'disabled'))
-+
-+  const preset = el('select', { class: 'form-select', id: 'stylus_preset' },
-+    ...Object.entries(PRESET_NAMES).map(([v, n]) => el('option', { value: v }, n)))
-+  preset.addEventListener('change', () => {
-+    if (preset.value === 'custom' && !parsePoints(config.stylus_curve).length) {
-+      config.stylus_curve = PRESET_POINTS[config.stylus_preset] || '0.5:0.5'
-+    }
-+    config.stylus_pressure_enabled = 'enabled'
-+    selected = -1
-+    set('stylus_preset', preset.value)
-+  })
-+
-+  const sliders = SLIDERS.map(([key, label, min, max, unit, help]) => {
-+    const input = el('input', { type: 'range', class: 'form-range', id: key, min, max, step: 1 })
-+    const value = el('span', { class: 'float-end' })
-+    input.addEventListener('input', () => set(key, Number(input.value)))
-+    controls[key] = () => { input.value = config[key]; value.textContent = `${config[key]}${unit}` }
-+    return el('div', { class: 'mb-2' }, el('label', { class: 'form-label w-100 mb-0', for: key }, label, value), input,
-+      el('div', { class: 'form-text mt-0' }, help))
-+  })
-+
-+  const toggles = TOGGLES.map(([key, label, help]) => {
-+    const input = el('input', { type: 'checkbox', class: 'form-check-input', id: key })
-+    input.addEventListener('change', () => set(key, input.checked ? 'enabled' : 'disabled'))
-+    controls[key] = () => { input.checked = config[key] === 'enabled' }
-+    return el('div', { class: 'form-check mb-2' }, input, el('label', { class: 'form-check-label', for: key }, label),
-+      el('div', { class: 'form-text mt-0' }, help))
-+  })
-+
-+  // ---- graph
-+  const graph = el('svg', { viewBox: `0 0 ${SIZE + PAD * 2} ${SIZE + PAD * 2}`, width: '100%', 'data-test': 'graph', style: 'max-width:460px;touch-action:none;user-select:none' })
-+  // The live dot sits in its own node so status polling never replaces the control points
-+  const plot = el('svg', { overflow: 'visible' })
-+  const dot = el('circle', { r: 5, fill: '#d63384', 'pointer-events': 'none', display: 'none', 'data-test': 'livedot' })
-+  graph.append(plot, dot)
-+  const drawLive = () => {
-+    if (!live?.contact) return dot.setAttribute('display', 'none')
-+    dot.setAttribute('cx', px(live.raw))
-+    dot.setAttribute('cy', py(live.out))
-+    dot.removeAttribute('display')
-+  }
-+  let downIndex = null
-+  let lastTap = -Infinity
-+  let downAt = [0, 0]
-+  const fromEvent = (e) => {
-+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(graph.getScreenCTM().inverse())
-+    return [(p.x - PAD) / SIZE, 1 - (p.y - PAD) / SIZE]
-+  }
-+  // Control points live in curve space; these map them onto the plotted transfer function
-+  const toPlot = ([cx, cy]) => {
-+    const { dead, full, lo, hi, gamma } = limits(config)
-+    return [dead + (full - dead) * Math.pow(cx, 1 / gamma), lo + cy * (hi - lo)]
-+  }
-+  const toCurve = ([x, y]) => {
-+    const { dead, full, lo, hi, gamma } = limits(config)
-+    return [Math.pow(clamp((x - dead) / (full - dead), 0, 1), gamma), hi > lo ? clamp((y - lo) / (hi - lo), 0, 1) : 0]
-+  }
-+  const points = () => parsePoints(config.stylus_preset === 'custom' ? config.stylus_curve : PRESET_POINTS[config.stylus_preset])
-+  const storePoints = (list) => {
-+    config.stylus_curve = list.map(([x, y]) => `${+x.toFixed(3)}:${+y.toFixed(3)}`).join(',')
-+    config.stylus_preset = 'custom'
-+    config.stylus_pressure_enabled = 'enabled'
-+  }
-+  const addPoint = (plot) => {
-+    const list = points()
-+    if (list.length >= MAX_POINTS - 2) return say(`A curve can have at most ${MAX_POINTS - 2} points.`)
-+    let [x, y] = toCurve(plot)
-+    x = clamp(x, 0.01, 0.99)
-+    if (list.some(([px_]) => Math.abs(px_ - x) < 0.01)) return say('There is already a point at that pressure.')
-+    list.push([x, y])
-+    list.sort((a, b) => a[0] - b[0])
-+    selected = list.findIndex((p) => p[0] === x)
-+    list[selected][1] = clamp(y, list[selected - 1]?.[1] ?? 0, list[selected + 1]?.[1] ?? 1)
-+    storePoints(list)
-+    refresh()
-+  }
-+  const removePoint = (i) => {
-+    const list = points()
-+    if (i < 0 || i >= list.length) return say('Select a point first.')
-+    list.splice(i, 1)
-+    selected = -1
-+    storePoints(list)
-+    refresh()
-+  }
-+  const movePoint = (i, plot) => {
-+    const list = points()
-+    const [x, y] = toCurve(plot)
-+    // Neighbours bound both axes, which keeps the curve monotonic
-+    list[i] = [clamp(x, (list[i - 1]?.[0] ?? 0) + 0.01, (list[i + 1]?.[0] ?? 1) - 0.01),
-+      clamp(y, list[i - 1]?.[1] ?? 0, list[i + 1]?.[1] ?? 1)]
-+    storePoints(list)
-+    refresh()
-+  }
-+  graph.addEventListener('pointerdown', (e) => {
-+    const index = e.target.getAttribute('data-index')
-+    downIndex = index
-+    downAt = [e.clientX, e.clientY]
-+    if (index === null) return
-+    selected = dragging = Number(index)
-+    graph.setPointerCapture(e.pointerId)
-+    refresh()
-+  })
-+  graph.addEventListener('pointermove', (e) => { if (dragging >= 0) movePoint(dragging, fromEvent(e)) })
-+  graph.addEventListener('pointercancel', () => { dragging = -1; lastTap = -Infinity })
-+  // Double-tap is detected on pointerup: redrawing the pressed node suppresses the browser's click event
-+  graph.addEventListener('pointerup', (e) => {
-+    dragging = -1
-+    // A drag is not a tap
-+    if (Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 6) {
-+      lastTap = -Infinity
-+      return
-+    }
-+    const now = e.timeStamp
-+    const double = now - lastTap < 400
-+    lastTap = double ? -Infinity : now
-+    if (!double) return
-+    if (downIndex === null) addPoint(fromEvent(e))
-+    else removePoint(Number(downIndex))
-+  })
-+
-+  function draw() {
-+    const curve = makeCurve(config.stylus_preset, config.stylus_curve)
-+    const { dead, full, lo, hi } = limits(config)
-+    const on = config.stylus_pressure_enabled === 'enabled'
-+    const nodes = []
-+    const line = (x1, y1, x2, y2, attrs) => nodes.push(el('line', { x1: px(x1), y1: py(y1), x2: px(x2), y2: py(y2), ...attrs }))
-+    const text = (x, y, value, anchor = 'middle') => nodes.push(el('text', { x, y, 'text-anchor': anchor, 'font-size': 11, fill: 'currentColor' }, value))
-+    for (let i = 0; i <= 4; i++) {
-+      line(i / 4, 0, i / 4, 1, { stroke: 'currentColor', 'stroke-opacity': 0.15 })
-+      line(0, i / 4, 1, i / 4, { stroke: 'currentColor', 'stroke-opacity': 0.15 })
-+      text(px(i / 4), py(0) + 14, `${i * 25}`)
-+      text(PAD - 6, py(i / 4) + 4, `${i * 25}`, 'end')
-+    }
-+    text(px(0.5), py(0) + 30, 'Physical pressure (%)')
-+    text(px(0), PAD - 12, 'Output pressure (%)', 'start')
-+    line(0, 0, 1, 1, { stroke: 'currentColor', 'stroke-opacity': 0.5, 'stroke-dasharray': '5 4', 'data-test': 'reference' })
-+    const bound = { stroke: '#d9822b', 'stroke-dasharray': '2 3', 'stroke-width': 1.5 }
-+    if (dead > 0) line(dead, 0, dead, 1, bound)
-+    if (full < 1) line(full, 0, full, 1, bound)
-+    if (lo > 0) line(0, lo, 1, lo, bound)
-+    if (hi < 1) line(0, hi, 1, hi, bound)
-+    let d = `M ${px(0)} ${py(0)} L ${px(dead)} ${py(0)} L ${px(dead)} ${py(lo)}`
-+    for (let i = 1; i <= 200; i++) {
-+      const x = dead + (full - dead) * (i / 200)
-+      d += ` L ${px(x)} ${py(shape(config, curve, x))}`
-+    }
-+    d += ` L ${px(1)} ${py(hi)}`
-+    nodes.push(el('path', { d, fill: 'none', stroke: 'var(--bs-primary, #0d6efd)', 'stroke-width': 2.5, opacity: on ? 1 : 0.35, 'data-test': 'curve' }))
-+    points().forEach((p, i) => {
-+      const [x, y] = toPlot(p)
-+      nodes.push(el('circle', { cx: px(x), cy: py(y), r: i === selected ? 9 : 7, 'data-index': i, fill: i === selected ? 'var(--bs-primary, #0d6efd)' : 'var(--bs-body-bg, #fff)', stroke: 'var(--bs-primary, #0d6efd)', 'stroke-width': 2.5, style: 'cursor:grab' }))
++// Line chart on a small canvas
++function spark(height, color) {
++  const canvas = el('canvas', { width: 600, height })
++  canvas.plot = (series, max = 1) => {
++    const g = canvas.getContext('2d')
++    g.clearRect(0, 0, canvas.width, canvas.height)
++    series.forEach((values, s) => {
++      g.strokeStyle = s ? '#8e8e93' : color
++      g.lineWidth = 2
++      g.beginPath()
++      values.forEach((v, i) => {
++        const x = values.length > 1 ? (i / (values.length - 1)) * canvas.width : 0
++        const y = canvas.height - 3 - clamp(v / max, 0, 1) * (canvas.height - 6)
++        i ? g.lineTo(x, y) : g.moveTo(x, y)
++      })
++      g.stroke()
 +    })
-+    plot.replaceChildren(...nodes)
-+    drawLive()
 +  }
++  return canvas
++}
 +
-+  function refresh() {
-+    enabled.checked = config.stylus_pressure_enabled === 'enabled'
-+    preset.value = config.stylus_preset
-+    Object.values(controls).forEach((f) => f())
-+    draw()
-+  }
-+  function set(key, value) {
-+    config[key] = value
-+    refresh()
-+  }
++export function mountStylusEditor(root, config, { fetchFn = (...a) => fetch(...a), pollMs = 100 } = {}) {
++  for (const [k, v] of Object.entries(DEFAULTS)) config[k] ??= v
++  let live = null          // last /api/stylus response
++  let samples = []         // recent host samples
++  let lastSeq = 0
++  let stopped = false
++  let timer = null
++  let applyTimer = null
++  let liveApply = true
++  let dirty = false
++  const undo = []
++  const syncers = []       // settings -> controls
++  const updaters = {}      // section -> telemetry -> view
++  let section = 'overview'
 +
-+  // ---- buttons
-+  const button = (label, action, style = 'btn-outline-secondary') => {
-+    const b = el('button', { type: 'button', class: `btn btn-sm ${style} me-2 mb-2`, 'data-action': label }, label)
-+    b.addEventListener('click', action)
-+    return b
-+  }
++  const toast = el('span', { class: 'help', role: 'status', 'data-test': 'message' })
++  const say = (t) => { toast.textContent = t }
++  const current = () => clean(config)
++
++  // ---- host communication
 +  async function apply(extra = {}) {
-+    const body = { ...extra }
-+    for (const [k, v] of Object.entries(DEFAULTS)) body[k] = typeof v === 'number' ? Number(config[k]) : String(config[k])
++    clearTimeout(applyTimer)
++    const body = { ...current(), ...extra }
 +    try {
 +      const r = await fetchFn('./api/stylus', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 +      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-+      say('Applied to the running stream. Press Save below to keep it after a restart.')
++      dirty = false
++      say('Applied to the stream. Press Save to keep it after a restart.')
 +    } catch (e) {
 +      say(`Could not apply: ${e.message}`)
 +    }
 +  }
-+  async function revert() {
-+    try {
-+      const r = await fetchFn('./api/config', { credentials: 'include' })
-+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-+      const stored = await r.json()
-+      saved = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, stored[k] ?? v]))
-+      Object.assign(config, saved)
-+      selected = -1
-+      refresh()
-+      await apply()
-+      say('Reverted to the saved configuration.')
-+    } catch (e) {
-+      say(`Could not reload the saved configuration: ${e.message}`)
++
++  // All setting changes go through here so that undo and live apply cover them
++  let lastEdit = ''
++  let lastEditAt = 0
++  function change(patch, group = '') {
++    const now = Date.now()
++    if (!group || group !== lastEdit || now - lastEditAt > 800) {
++      undo.push(current())
++      if (undo.length > 50) undo.shift()
++    }
++    lastEdit = group
++    lastEditAt = now
++    Object.assign(config, patch)
++    changed()
++  }
++  function changed() {
++    dirty = true
++    syncers.forEach((f) => f())
++    if (liveApply) {
++      clearTimeout(applyTimer)
++      applyTimer = setTimeout(apply, 120)
++    } else {
++      say('Not applied yet.')
++    }
++  }
++  function doUndo() {
++    const previous = undo.pop()
++    if (!previous) return
++    Object.assign(config, previous)
++    lastEdit = ''
++    changed()
++  }
++
++  // ---- reusable controls
++  const toggle = (key, label, description) => {
++    const input = el('input', { type: 'checkbox', class: 'switch', id: key, role: 'switch', onchange: () => change({ [key]: input.checked ? 'enabled' : 'disabled' }) })
++    syncers.push(() => { input.checked = config[key] === 'enabled' })
++    return el('div', { class: 'row2' }, el('label', { for: key }, label, description ? help(description) : null), input)
++  }
++  const slider = (key, label, min, max, unit, description) => {
++    const input = el('input', { type: 'range', id: key, min, max, step: 1, oninput: () => change({ [key]: Number(input.value) }, key) })
++    const value = el('b', {})
++    syncers.push(() => { input.value = config[key]; value.textContent = `${config[key]}${unit}` })
++    return el('div', { class: 'row2', style: 'display:block' }, el('div', { style: 'display:flex;justify-content:space-between' }, el('label', { for: key }, label), value), input, help(description))
++  }
++  const segmented = (name, options, isOn, pick) => {
++    const buttons = options.map(([value, label]) => el('button', { type: 'button', 'data-seg': `${name}:${value}`, onclick: () => pick(value) }, label))
++    syncers.push(() => buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(isOn(options[i][0])))))
++    return el('div', { class: 'seg', role: 'group', 'aria-label': name }, ...buttons)
++  }
++  const stat = (label, key) => {
++    const value = el('b', { 'data-test': key }, '–')
++    return [value, el('div', { class: 'tile' }, el('span', { class: 'help' }, label), value)]
++  }
++
++  // ---- capability table (used in two places)
++  function capabilities() {
++    const cells = {}
++    const rows = ['Apple Pencil detected', 'Pressure', 'Tilt', 'Azimuth', 'Altitude', 'Hover', 'Double-tap', 'Palm rejection'].map((name) => {
++      cells[name] = [el('td', { class: 'state', 'data-test': `cap-${name}` }), el('td', { class: 'help' })]
++      return el('tr', {}, el('td', {}, name), ...cells[name])
++    })
++    const set = (name, state, note) => {
++      const [a, b] = cells[name]
++      setText(a, state)
++      a.setAttribute('data-s', state)
++      setText(b, note)
++    }
++    const update = () => {
++      const t = live
++      const seen = t && t.events > 0
++      const active = seen && t.age_ms < 2000
++      const state = (has) => (!has ? 'Not detected' : active ? 'Active' : 'Supported')
++      set('Apple Pencil detected', state(seen), seen ? 'A pen is sending events. The protocol does not name the model.' : 'Touch the Pencil to the streamed screen.')
++      set('Pressure', state(seen && t.max_raw > 0), seen ? `Peak ${pct(t.max_raw)}` : '')
++      set('Tilt', state(seen && t.tilt_deg >= 0), t?.tilt_deg >= 0 ? `${t.tilt_deg}° from upright` : '')
++      set('Azimuth', state(seen && t.rotation_deg >= 0), t?.rotation_deg >= 0 ? `${t.rotation_deg}°` : '')
++      set('Altitude', state(seen && t.tilt_deg >= 0), t?.tilt_deg >= 0 ? `${90 - t.tilt_deg}° (90° minus tilt)` : '')
++      set('Hover', t?.hover_seen ? state(true) : 'Not detected', t?.hover_seen ? 'Reported by the client' : 'As far as known, iPad Air 5 has no Pencil hover.')
++      set('Double-tap', 'Requires client modification', 'Moonlight iOS does not send it.')
++      set('Palm rejection', 'Not detected', 'Done by iPadOS. Apollo cannot tell a palm from a finger; see the touch counter.')
++    }
++    return [el('table', {}, el('tbody', {}, ...rows)), update]
++  }
++
++  // ---------------- sections
++  const sections = {}
++
++  // Overview
++  {
++    const [outV, outT] = stat('Output pressure', 'ov-out')
++    const [tiltV, tiltT] = stat('Tilt', 'ov-tilt')
++    const [rateV, rateT] = stat('Pen samples per second', 'ov-rate')
++    const [procV, procT] = stat('Host processing', 'ov-proc')
++    const chart = spark(120, '#0a6cdb')
++    const [table, updateCaps] = capabilities()
++    sections.overview = ['Overview', '◎', [el('div', { class: 'tiles' }, outT, tiltT, rateT, procT),
++      card('Pressure', chart, help('Blue is what Windows receives. Grey is what the iPad sent.')), card('Stylus capabilities', table)]]
++    updaters.overview = () => {
++      updateCaps()
++      outV.textContent = live?.contact ? pct(live.out) : '0.0%'
++      tiltV.textContent = live?.tilt_deg >= 0 ? `${live.tilt_deg}°` : '–'
++      rateV.textContent = live?.rate_hz ? Math.round(live.rate_hz) : '–'
++      procV.textContent = live?.events ? `${(live.inject_us / 1000).toFixed(2)} ms` : '–'
++      chart.plot([samples.map((s) => s.out), samples.map((s) => s.raw)])
 +    }
 +  }
 +
-+  // ---- test panel
-+  const stat = (label, key) => {
-+    const value = el('td', { 'data-test': key }, '–')
-+    return [value, el('tr', {}, el('th', { class: 'fw-normal' }, label), value)]
++  // Apple Pencil
++  {
++    const [table, updateCaps] = capabilities()
++    const dial = el('svg', { viewBox: '-60 -60 120 120', width: 150, 'data-test': 'dial' })
++    const dialText = help('No tilt data yet.')
++    const touch = el('b', { 'data-test': 'touches' }, '0 / 0')
++    sections.pencil = ['Apple Pencil', '✎', [
++      card('Capabilities', table),
++      card('Tilt and orientation', el('div', { style: 'text-align:center' }, dial, dialText),
++        toggle('stylus_tilt', 'Send tilt to Windows', 'Azimuth is always forwarded.'),
++        toggle('stylus_undo_tilt_boost', 'Undo Moonlight tilt boost', 'Moonlight for iPad raises pressure as the Pencil leans. Leave off for other clients.')),
++      card('Double-tap', help('Requires a modified Moonlight iOS app (it does not listen for the gesture), so there are no actions to configure here. Switch tools in Photoshop with a keyboard shortcut or its on-screen toolbar.')),
++      card('Palm and finger touches', el('div', { class: 'row2' }, el('span', {}, 'Touches received / while pen was down'), touch),
++        help('Rest your hand as you normally draw. If the second number rises, palm contact is getting through: turn off touch painting gestures in your drawing app.'))]]
++    updaters.pencil = () => {
++      updateCaps()
++      touch.textContent = `${live?.touches ?? 0} / ${live?.touches_during_pen ?? 0}`
++      const tilt = live?.tilt_deg ?? -1
++      const az = live?.rotation_deg ?? -1
++      const r = tilt >= 0 ? (tilt / 90) * 50 : 0
++      // Rotation 0 points up and increases clockwise
++      const x = az >= 0 ? r * Math.sin((az * Math.PI) / 180) : 0
++      const y = az >= 0 ? -r * Math.cos((az * Math.PI) / 180) : 0
++      dial.replaceChildren(el('circle', { r: 50, fill: 'none', stroke: 'currentColor', 'stroke-opacity': 0.3 }),
++        el('line', { x1: 0, y1: 0, x2: x, y2: y, stroke: 'var(--acc)', 'stroke-width': 6, 'stroke-linecap': 'round' }),
++        el('circle', { r: 4, fill: 'currentColor' }))
++      dialText.textContent = tilt >= 0 ? `Tilt ${tilt}°, azimuth ${az >= 0 ? `${az}°` : 'unknown'}` : 'No tilt data yet.'
++    }
 +  }
-+  const stats = {}
-+  const rows = [['raw', 'Raw pressure from iPad'], ['out', 'Output to Windows'], ['max', 'Highest raw'], ['min', 'Lowest raw while touching'], ['pen', 'Stylus input detected'], ['tilt', 'Tilt'], ['count', 'Strokes / events']]
-+    .map(([key, label]) => { const [cell, row] = stat(label, key); stats[key] = cell; return row })
-+  const show = () => {
-+    const t = live
-+    stats.raw.textContent = t.contact ? pct(t.raw) : '0.0%'
-+    stats.out.textContent = t.contact ? pct(t.out) : '0.0%'
-+    stats.max.textContent = t.events ? pct(t.max_raw) : '–'
-+    stats.min.textContent = t.min_contact_raw ? pct(t.min_contact_raw) : '–'
-+    stats.pen.textContent = t.events ? `Yes (${t.age_ms < 2000 ? 'active' : 'idle'})${t.hover_seen ? ', hover reported' : ''}` : 'No pen events received yet'
-+    stats.tilt.textContent = t.tilt_deg >= 0 ? `Available (${t.tilt_deg}° from upright)` : 'Not received'
-+    stats.count.textContent = `${t.strokes} / ${t.events}`
++
++  // Pressure & Curves
++  {
++    let selected = -1
++    let dragging = -1
++    let downIndex = null
++    let downAt = [0, 0]
++    let lastTap = -Infinity
++    let dragBase = null
++    const graph = el('svg', { viewBox: `0 0 ${SIZE + PAD * 2} ${SIZE + PAD * 2}`, width: '100%', 'data-test': 'graph', style: 'touch-action:none;user-select:none' })
++    const plot = el('g')
++    const dot = el('circle', { r: 6, fill: '#ff2d55', 'pointer-events': 'none', display: 'none', 'data-test': 'livedot' })
++    graph.append(plot, dot)
++    const frame = el('div', { class: 'graph' }, graph)
++
++    const points = () => parsePoints(config.stylus_preset === 'custom' ? config.stylus_curve : PRESET_POINTS[config.stylus_preset])
++    const curveNow = () => makeCurve(config.stylus_preset, config.stylus_curve, config.stylus_interpolation)
++    const toPlot = ([cx, cy]) => {
++      const { dead, full, lo, hi, gamma } = limits(config)
++      return [dead + (full - dead) * Math.pow(cx, 1 / gamma), lo + cy * (hi - lo)]
++    }
++    const toCurve = ([x, y]) => {
++      const { dead, full, lo, hi, gamma } = limits(config)
++      return [Math.pow(clamp((x - dead) / (full - dead), 0, 1), gamma), hi > lo ? clamp((y - lo) / (hi - lo), 0, 1) : 0]
++    }
++    const patchFor = (list) => ({
++      stylus_curve: list.map(([x, y]) => `${+x.toFixed(3)}:${+y.toFixed(3)}`).join(','),
++      stylus_preset: 'custom',
++      stylus_pressure_enabled: 'enabled',
++    })
++    const addPoint = (at) => {
++      const list = points()
++      if (list.length >= MAX_POINTS - 2) return say(`A curve can have at most ${MAX_POINTS - 2} points.`)
++      let [x, y] = toCurve(at)
++      x = clamp(x, 0.01, 0.99)
++      if (list.some(([other]) => Math.abs(other - x) < 0.01)) return say('There is already a point at that pressure.')
++      list.push([x, y])
++      list.sort((a, b) => a[0] - b[0])
++      selected = list.findIndex((p) => p[0] === x)
++      list[selected][1] = clamp(y, list[selected - 1]?.[1] ?? 0, list[selected + 1]?.[1] ?? 1)
++      change(patchFor(list))
++    }
++    const removePoint = (i) => {
++      const list = points()
++      if (i < 0 || i >= list.length) return say('Select a point first.')
++      list.splice(i, 1)
++      selected = -1
++      change(patchFor(list))
++    }
++    const movePoint = (i, at, group) => {
++      const list = points()
++      if (!list[i]) return
++      const [x, y] = toCurve(at)
++      // Neighbours bound both axes, which keeps the curve monotonic
++      list[i] = [clamp(x, (list[i - 1]?.[0] ?? 0) + 0.01, (list[i + 1]?.[0] ?? 1) - 0.01),
++        clamp(y, list[i - 1]?.[1] ?? 0, list[i + 1]?.[1] ?? 1)]
++      change(patchFor(list), group)
++    }
++    const fromEvent = (e) => {
++      const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(graph.getScreenCTM().inverse())
++      return [(p.x - PAD) / SIZE, 1 - (p.y - PAD) / SIZE]
++    }
++    graph.addEventListener('pointerdown', (e) => {
++      downIndex = e.target.getAttribute('data-index')
++      downAt = [e.clientX, e.clientY]
++      if (downIndex === null) return
++      selected = dragging = Number(downIndex)
++      dragBase = `drag${e.timeStamp}`
++      graph.setPointerCapture(e.pointerId)
++      syncers.forEach((f) => f())
++    })
++    graph.addEventListener('pointermove', (e) => {
++      if (dragging >= 0 && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 3) movePoint(dragging, fromEvent(e), dragBase)
++    })
++    graph.addEventListener('pointercancel', () => { dragging = -1; lastTap = -Infinity })
++    // Double-tap is detected on pointerup: redrawing the pressed node suppresses the browser's click
++    graph.addEventListener('pointerup', (e) => {
++      dragging = -1
++      if (Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 6) { lastTap = -Infinity; return }
++      const double = e.timeStamp - lastTap < 400
++      lastTap = double ? -Infinity : e.timeStamp
++      if (!double) return
++      if (downIndex === null) addPoint(fromEvent(e))
++      else removePoint(Number(downIndex))
++    })
++
++    const list = el('tbody', { 'data-test': 'points' })
++    function draw() {
++      const curve = curveNow()
++      const { dead, full, lo, hi } = limits(config)
++      const nodes = []
++      const line = (x1, y1, x2, y2, attrs) => nodes.push(el('line', { x1: px(x1), y1: py(y1), x2: px(x2), y2: py(y2), ...attrs }))
++      const text = (x, y, value, anchor = 'middle') => nodes.push(el('text', { x, y, 'text-anchor': anchor, 'font-size': 10, fill: 'var(--mute)' }, value))
++      for (let i = 0; i <= 4; i++) {
++        line(i / 4, 0, i / 4, 1, { stroke: 'var(--line)' })
++        line(0, i / 4, 1, i / 4, { stroke: 'var(--line)' })
++        text(px(i / 4), py(0) + 14, `${i * 25}`)
++        text(PAD - 6, py(i / 4) + 4, `${i * 25}`, 'end')
++      }
++      text(px(0.5), py(0) + 30, 'Physical pressure (%)')
++      text(px(0), PAD - 12, 'Output pressure (%)', 'start')
++      line(0, 0, 1, 1, { stroke: 'var(--mute)', 'stroke-dasharray': '5 4' })
++      const bound = { stroke: 'var(--warn)', 'stroke-dasharray': '2 3', 'stroke-width': 1.5 }
++      if (dead > 0) line(dead, 0, dead, 1, bound)
++      if (full < 1) line(full, 0, full, 1, bound)
++      if (lo > 0) line(0, lo, 1, lo, bound)
++      if (hi < 1) line(0, hi, 1, hi, bound)
++      let d = `M ${px(0)} ${py(0)} L ${px(dead)} ${py(0)} L ${px(dead)} ${py(lo)}`
++      for (let i = 1; i <= 200; i++) {
++        const x = dead + (full - dead) * (i / 200)
++        d += ` L ${px(x)} ${py(shape(config, curve, x))}`
++      }
++      d += ` L ${px(1)} ${py(hi)}`
++      nodes.push(el('path', { d, fill: 'none', stroke: 'var(--acc)', 'stroke-width': 3, opacity: config.stylus_pressure_enabled === 'enabled' ? 1 : 0.3, 'data-test': 'curve' }))
++      points().forEach((p, i) => {
++        const [x, y] = toPlot(p)
++        nodes.push(el('circle', { cx: px(x), cy: py(y), r: i === selected ? 9 : 7, 'data-index': i, fill: i === selected ? 'var(--acc)' : 'var(--card)', stroke: 'var(--acc)', 'stroke-width': 2.5, style: 'cursor:grab' }))
++      })
++      plot.replaceChildren(...nodes)
++    }
++    function drawPoints() {
++      const current = points()
++      // Same number of rows: update values in place, so focus survives tabbing between fields
++      if (list.children.length === current.length) {
++        current.forEach((p, i) => toPlot(p).forEach((v, axis) => {
++          const input = list.children[i].querySelectorAll('input')[axis]
++          const value = (v * 100).toFixed(1)
++          if (input.value !== value && (input !== document.activeElement || input.defaultValue !== value)) input.value = input.defaultValue = value
++        }))
++        return
++      }
++      list.replaceChildren(...current.map((p, i) => {
++        const [x, y] = toPlot(p)
++        const field = (value, axis) => {
++          const input = el('input', { type: 'number', min: 0, max: 100, step: 0.1, value: (value * 100).toFixed(1), 'aria-label': `Point ${i + 1} ${axis}` })
++          input.addEventListener('change', () => {
++            const at = toPlot(points()[i])
++            at[axis === 'physical' ? 0 : 1] = Number(input.value) / 100
++            input.defaultValue = input.value
++            movePoint(i, at)
++            // Show the value actually used (neighbouring points can limit it)
++            input.value = input.defaultValue = (toPlot(points()[i])[axis === 'physical' ? 0 : 1] * 100).toFixed(1)
++          })
++          return el('td', {}, input)
++        }
++        return el('tr', {}, el('td', {}, `${i + 1}`), field(x, 'physical'), field(y, 'output'), el('td', {}, button('Remove', () => removePoint(i))))
++      }))
++    }
++    syncers.push(draw, drawPoints)
++
++    const [rawV, rawT] = stat('Physical', 'raw')
++    const [outV, outT] = stat('Output', 'out')
++    const [peakV, peakT] = stat('Peak', 'peak')
++    const [minV, minT] = stat('Lightest contact', 'min')
++    const inactive = el('div', { class: 'help', 'data-test': 'inactive' })
++    const zoom = button('Enlarge graph', () => {
++      const big = frame.classList.toggle('big')
++      zoom.textContent = big ? 'Shrink graph' : 'Enlarge graph'
++    })
++    sections.curves = ['Pressure & Curves', '∿', [
++      card('Response curve',
++        toggle('stylus_pressure_enabled', 'Pressure processing', 'Off passes pressure through unchanged.'),
++        segmented('preset', [['linear', 'Linear'], ['soft', 'Soft'], ['very_soft', 'Very Soft'], ['firm', 'Firm'], ['precision', 'Precision'], ['custom', 'Custom']],
++          (v) => config.stylus_preset === v,
++          (v) => {
++            const patch = { stylus_preset: v, stylus_pressure_enabled: 'enabled' }
++            if (v === 'custom' && !parsePoints(config.stylus_curve).length) patch.stylus_curve = PRESET_POINTS[config.stylus_preset] || '0.5:0.5'
++            selected = -1
++            change(patch)
++          }),
++        frame, inactive, el('div', { class: 'tiles' }, rawT, outT, peakT, minT),
++        help('Drag a point to move it. Double-tap empty space to add one, or a point to remove it.'),
++        button('Add point', () => {
++          const xs = [0, ...points().map((p) => p[0]), 1]
++          let best = 0
++          for (let i = 1; i + 1 < xs.length; i++) if (xs[i + 1] - xs[i] > xs[best + 1] - xs[best]) best = i
++          const x = (xs[best] + xs[best + 1]) / 2
++          addPoint(toPlot([x, evalCurve(curveNow(), x)]))
++        }),
++        button('Remove selected point', () => removePoint(selected)), zoom,
++        button('Reset to linear', () => change({ stylus_preset: 'linear', stylus_curve: '', stylus_sensitivity: 0, stylus_min_pressure: 0, stylus_max_pressure: 100, stylus_dead_zone: 0, stylus_full_pressure_at: 100 })),
++        el('details', {}, el('summary', {}, 'Point values'), el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Physical %'), el('th', {}, 'Output %'), el('th', {}))), list))),
++      card('Range',
++        slider('stylus_full_pressure_at', 'Full pressure at', 10, 100, '%', 'Physical pressure that already counts as 100%.'),
++        slider('stylus_dead_zone', 'Pressure threshold', 0, 50, '%', 'Anything at or below this gives no output.'),
++        slider('stylus_sensitivity', 'Sensitivity', -100, 100, '', 'Positive makes light touches stronger.'),
++        slider('stylus_min_pressure', 'Minimum output', 0, 100, '%', 'Output while barely touching.'),
++        slider('stylus_max_pressure', 'Maximum output', 0, 100, '%', 'Highest pressure sent to Windows.')),
++      card('Interpolation', segmented('interpolation', [['smooth', 'Smooth'], ['linear', 'Straight segments']], (v) => config.stylus_interpolation === v, (v) => change({ stylus_interpolation: v })),
++        help('Smooth is monotone cubic, the same as before. Brush size and opacity response to pressure are set in Photoshop’s brush settings, not here.'))]]
++    updaters.curves = () => {
++      const on = live?.contact
++      if (on) { dot.setAttribute('cx', px(live.raw)); dot.setAttribute('cy', py(live.out)); dot.removeAttribute('display') } else dot.setAttribute('display', 'none')
++      rawV.textContent = on ? pct(live.raw) : '0.0%'
++      outV.textContent = on ? pct(live.out) : '0.0%'
++      peakV.textContent = live?.events ? pct(live.max_raw) : '–'
++      minV.textContent = live?.min_contact_raw ? pct(live.min_contact_raw) : '–'
++      inactive.textContent = live?.events ? (on ? 'Live: Pencil touching.' : 'Pencil detected. Draw to see the marker move.') : 'Live preview inactive: no pen events received.'
++    }
 +  }
++
++  // Drawing Experience
++  {
++    const level = () => Object.entries(SMOOTHING_LEVELS).find(([, v]) => v === Number(config.stylus_smoothing))?.[0] ?? 'Custom'
++    sections.drawing = ['Drawing Experience', '〰', [
++      card('Pressure smoothing',
++        segmented('smoothing', [...Object.keys(SMOOTHING_LEVELS), 'Custom'].map((n) => [n, n]), (v) => level() === v,
++          (v) => { if (v in SMOOTHING_LEVELS) change({ stylus_smoothing: SMOOTHING_LEVELS[v], stylus_pressure_enabled: 'enabled' }) }),
++        slider('stylus_smoothing', 'Amount', 0, 90, '%', 'Steadies pressure only. Position is never delayed or changed.'),
++        toggle('stylus_adaptive_smoothing', 'Adaptive', 'Smooths less when pressure changes quickly, so attacks and lifts stay crisp.'),
++        help('Smoothing needs pressure processing to be on.')),
++      card('Stroke stabilization', help('Apollo does not move or delay pen positions. Use your drawing app’s stabilization (in Photoshop, the brush Smoothing value), so you control the lag per brush.')),
++      card('Event handling', help('Pen contact samples are never merged when the input queue backs up. Moonlight for iPad currently skips the Pencil’s extra in-between samples; changing that needs a modified client.'))]]
++  }
++
++  // Performance
++  {
++    const [rateV, rateT] = stat('Pen samples per second', 'rate')
++    const [gapV, gapT] = stat('Longest gap in a stroke', 'gap')
++    const [procV, procT] = stat('Last processing', 'proc')
++    const [worstV, worstT] = stat('Slowest processing', 'worst')
++    const rateChart = spark(80, '#1f8a4c')
++    const stepChart = spark(80, '#a86400')
++    const quality = el('tbody')
++    const rates = []
++    sections.performance = ['Performance', '◔', [
++      el('div', { class: 'tiles' }, rateT, gapT, procT, worstT),
++      card('Pen sample rate', rateChart, help('Input from the Pencil as it reaches Apollo. This is not video frame rate.')),
++      card('Pressure change between samples', stepChart),
++      card('Drawing quality', el('table', {}, quality)),
++      card('Streaming performance', help('Apollo does not report FPS, frame time, network latency, jitter or packet loss to this page. Moonlight’s on-screen statistics overlay shows the streaming figures.'))]]
++    updaters.performance = () => {
++      rateV.textContent = live?.rate_hz ? `${Math.round(live.rate_hz)} Hz` : '–'
++      gapV.textContent = live?.max_gap_ms ? `${live.max_gap_ms.toFixed(0)} ms` : '–'
++      procV.textContent = live?.events ? `${live.inject_us.toFixed(0)} µs` : '–'
++      worstV.textContent = live?.events ? `${live.max_inject_us.toFixed(0)} µs` : '–'
++      rates.push(live?.rate_hz || 0)
++      if (rates.length > 100) rates.shift()
++      rateChart.plot([rates], Math.max(120, ...rates))
++      const steps = samples.slice(1).map((s, i) => (s.stroke === samples[i].stroke ? Math.abs(s.out - samples[i].out) : 0))
++      stepChart.plot([steps], 0.3)
++      const worst = steps.length ? Math.max(...steps) : 0
++      const rows = [
++        ['Largest pressure jump (recent)', steps.length ? pct(worst) : '–'],
++        ['Input consistency', !live?.max_gap_ms ? '–' : live.max_gap_ms < 50 ? 'Steady' : 'Has pauses (network, or a Pencil held still)'],
++        ['Dropped events', 'Cannot be measured: pen packets carry no sequence number'],
++        ['Latency', 'Host processing only. End-to-end latency is not measured.'],
++        ['Connection', live ? (live.age_ms >= 0 && live.age_ms < 2000 ? 'Pen data arriving' : 'Page connected, pen idle') : 'Apollo not reachable'],
++      ]
++      quality.replaceChildren(...rows.map(([a, b]) => el('tr', {}, el('td', {}, a), el('td', {}, b))))
++    }
++  }
++
++  // Calibration
++  {
++    let recording = null
++    let since = 0
++    const takes = { light: [], firm: [] }
++    let result = null
++    const status = el('div', { 'data-test': 'cal-status' })
++    const outcome = el('div', { 'data-test': 'cal-result' })
++    const use = button('Use recommendation', () => { change(result.settings); say('Calibration applied. Undo restores what you had.') }, 'main')
++    use.disabled = true
++    const finish = () => {
++      if (!recording) return
++      // Drop taps (such as the one that pressed the button): keep strokes with some length
++      const byStroke = new Map()
++      for (const s of samples) if (s.seq > since) byStroke.set(s.stroke, [...(byStroke.get(s.stroke) || []), s])
++      takes[recording] = [...byStroke.values()].filter((v) => v.length >= 15).flatMap((v) => v.map((s) => s.in))
++      status.textContent = takes[recording].length ? `Recorded ${takes[recording].length} samples for the ${recording} stroke.` : 'No stroke recorded. Draw a longer line, then press Stop.'
++      recording = null
++      result = null
++      use.disabled = true
++      outcome.textContent = ''
++      if (takes.light.length && takes.firm.length) {
++        result = recommend(takes.light, takes.firm)
++        use.disabled = !result.ok
++        outcome.textContent = result.ok
++          ? `Lightest ${pct(result.light)}, firm ${pct(result.firm)}. Suggested: ${result.settings.stylus_preset.replace('_', ' ')} curve, full pressure at ${result.settings.stylus_full_pressure_at}%, threshold ${result.settings.stylus_dead_zone}%.`
++          : result.reason
++      }
++    }
++    const start = (kind) => {
++      recording = kind
++      since = lastSeq
++      samples = []
++      status.textContent = kind === 'light' ? 'Draw a few long lines as lightly as you comfortably can, then press Stop.' : 'Draw a few long lines at your comfortable firmest (no need to push hard), then press Stop.'
++    }
++    sections.calibration = ['Calibration', '⌖', [
++      card('Guided calibration', help('Draw anywhere on the streamed screen while recording. Calibration only changes how pressure is mapped, never the raw input.'),
++        button('1. Record light stroke', () => start('light')), button('2. Record firm stroke', () => start('firm')), button('Stop', finish), status, outcome, use,
++        button('Restore full range', () => change({ stylus_full_pressure_at: 100, stylus_dead_zone: 0, stylus_preset: 'linear', stylus_sensitivity: 0, stylus_min_pressure: 0, stylus_max_pressure: 100 }))),
++      card('Keep it', help('Save the result as a profile (for example Light drawing, Line art or Heavy pressure) with the profile controls at the top.'))]]
++  }
++
++  // Test canvas
++  {
++    let dark = false
++    let grid = true
++    let size = 24
++    let prev = null
++    const canvas = el('canvas', { width: 800, height: 440, 'data-test': 'canvas', style: 'touch-action:none' })
++    const note = help('Draw here with the Pencil. Open this page on the PC through Moonlight so the pen reaches the browser.')
++    note.setAttribute('data-test', 'local')
++    const paint = () => {
++      const g = canvas.getContext('2d')
++      g.fillStyle = dark ? '#111' : '#fff'
++      g.fillRect(0, 0, canvas.width, canvas.height)
++      if (!grid) return
++      g.strokeStyle = dark ? '#333' : '#e4e4e8'
++      g.lineWidth = 1
++      for (let x = 40; x < canvas.width; x += 40) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, canvas.height); g.stroke() }
++      for (let y = 40; y < canvas.height; y += 40) { g.beginPath(); g.moveTo(0, y); g.lineTo(canvas.width, y); g.stroke() }
++    }
++    const segment = (e) => {
++      const r = canvas.getBoundingClientRect()
++      const at = [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height]
++      if (prev && e.buttons && e.pointerType === 'pen') {
++        const g = canvas.getContext('2d')
++        g.strokeStyle = dark ? '#fff' : '#111'
++        g.lineCap = 'round'
++        g.lineWidth = 0.5 + e.pressure * size
++        g.beginPath(); g.moveTo(...prev); g.lineTo(...at); g.stroke()
++      }
++      prev = at
++    }
++    canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); prev = null; segment(e) })
++    canvas.addEventListener('pointermove', (e) => {
++      const events = e.getCoalescedEvents?.() ?? []
++      ;(events.length ? events : [e]).forEach(segment)
++      note.textContent = e.pointerType === 'pen' ? `Pen: pressure ${pct(e.pressure)}, tilt ${e.tiltX}° / ${e.tiltY}°` : `This is a ${e.pointerType}, not a pen, so nothing is drawn.`
++    })
++    for (const type of ['pointerup', 'pointercancel', 'pointerleave']) canvas.addEventListener(type, () => { prev = null })
++    const gridButton = button('Grid', () => { grid = !grid; paint() })
++    const sizeInput = el('input', { type: 'range', min: 2, max: 60, value: size, 'aria-label': 'Brush size', oninput: () => { size = Number(sizeInput.value) } })
++    const table = el('tbody', { 'data-test': 'stroke-stats' })
++    const chart = spark(120, '#0a6cdb')
++    paint()
++    sections.test = ['Test Canvas', '✐', [
++      card('Canvas', button('White', () => { dark = false; paint() }), button('Dark', () => { dark = true; paint() }), gridButton, button('Clear canvas', paint),
++        button('Reset test', () => { samples = []; paint(); apply({ reset_telemetry: true }) }), sizeInput, canvas, note),
++      card('Last stroke', chart, el('table', {}, table),
++        help('Consistency: hold one pressure along a long line and watch Variation. Transition: press gradually harder, then lighter; the chart should rise and fall without steps. Tilt: draw at different angles and check the tilt range.'))]]
++    updaters.test = () => {
++      const last = samples[samples.length - 1]
++      const stroke = last ? samples.filter((s) => s.stroke === last.stroke) : []
++      const s = strokeStats(stroke)
++      chart.plot([stroke.map((v) => v.out), stroke.map((v) => v.raw)])
++      const rows = !s ? [['Waiting for a stroke', '']] : [
++        ['Samples / duration', `${s.count} / ${s.seconds.toFixed(1)} s`], ['Output range', `${pct(s.min)} – ${pct(s.max)}`], ['Average', pct(s.mean)],
++        ['Variation (standard deviation)', pct(s.sd)], ['Largest jump', pct(s.step)], ['Tilt range', s.tiltMin >= 0 ? `${s.tiltMin}° – ${s.tiltMax}°` : 'Not received']]
++      table.replaceChildren(...rows.map(([a, b]) => el('tr', {}, el('td', {}, a), el('td', {}, b))))
++    }
++  }
++
++  // Advanced
++  {
++    const raw = el('pre', { 'data-test': 'rawjson', style: 'max-height:260px;overflow:auto;font-size:12px' })
++    const warnings = []
++    if (config.native_pen_touch === 'disabled') warnings.push('Native Pen/Touch Support is off on the Input tab, so no pen events will arrive.')
++    if (config.mouse === 'disabled') warnings.push('Mouse input is off on the Input tab, which also blocks pen input in Apollo.')
++    // Settings as last saved on the host; profiles are kept by "Restore defaults"
++    async function revert() {
++      try {
++        const r = await fetchFn('./api/config', { credentials: 'include' })
++        if (!r.ok) throw new Error(`HTTP ${r.status}`)
++        const saved = await r.json()
++        change(clean(saved))
++        config.stylus_profiles = saved.stylus_profiles ?? ''
++        syncers.forEach((f) => f())
++        say('Reverted to the saved configuration.')
++      } catch (e) {
++        say(`Could not load the saved settings: ${e.message}`)
++      }
++    }
++    sections.advanced = ['Advanced', '⚙', [
++      card('Saved settings', button('Revert to saved', revert), button('Restore defaults', () => { change(clean({})); say('Defaults restored. Your profiles are kept. Press Save to keep this.') })),
++      card('Raw input', raw, button('Export diagnostics', () => download('stylus-diagnostics.json', { settings: current(), telemetry: live, samples })), button('Reset readings', () => apply({ reset_telemetry: true }))),
++      card('Compatibility and troubleshooting', ...warnings.map((w) => el('div', { class: 'state', 'data-s': 'Requires' }, w)),
++        help('Photoshop: Apollo delivers Windows Ink only, so keep any “Use WinTab” preference off.'),
++        help('For packet-level logs, set Minimum Log Level to Debug on the General tab. Set it back afterwards.'))]]
++    updaters.advanced = () => {
++      const { samples: _, ...rest } = live || {}
++      raw.textContent = live ? JSON.stringify(rest, null, 1) : 'Apollo not reachable.'
++    }
++  }
++
++  // ---- profiles
++  function download(name, data) {
++    const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: name })
++    a.click()
++    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
++  }
++  const profiles = () => parseProfiles(config.stylus_profiles)
++  let chosen = ''
++  const picker = el('select', { 'aria-label': 'Profile', 'data-test': 'profile' })
++  const nameInput = el('input', { type: 'text', placeholder: 'Profile name', maxlength: 60, 'aria-label': 'Profile name' })
++  let removed = null
++  const store = (list) => { config.stylus_profiles = encodeProfiles(list); changed() }
++  const mine = () => chosen.startsWith('mine:') ? profiles().find((p) => p.name === chosen.slice(5)) : null
++  picker.addEventListener('change', () => {
++    chosen = picker.value
++    const source = chosen.startsWith('mine:') ? mine() : STARTERS.find((p) => `starter:${p.name}` === chosen)
++    nameInput.value = source?.name ?? ''
++    if (source) change(source.settings)
++  })
++  const create = (name, settings) => {
++    const list = profiles()
++    const unique = uniqueName(list, name)
++    chosen = `mine:${unique}`
++    nameInput.value = unique
++    store([...list, { name: unique, settings }])
++  }
++  const needMine = (then) => () => { const p = mine(); p ? then(p) : say('Choose one of your own profiles first.') }
++  const restore = button('Undo delete', () => { if (removed) { create(removed.name, removed.settings); removed = null; restore.hidden = true } })
++  restore.hidden = true
++  const file = el('input', { type: 'file', accept: 'application/json,.json', hidden: '', 'data-test': 'import' })
++  file.addEventListener('change', async () => {
++    const incoming = parseProfiles(await file.files[0].text())
++    file.value = ''
++    if (!incoming.length) return say('That file has no valid profiles.')
++    const list = profiles()
++    for (const p of incoming) list.push({ ...p, name: uniqueName(list, p.name) })
++    store(list)
++    say(`Imported ${incoming.length} profile(s).`)
++  })
++  const manage = el('details', { class: 'card2', style: 'grid-column:1/-1;margin:0' }, el('summary', {}, 'Manage profiles'), el('div', { style: 'margin-top:10px' },
++    nameInput, ' ',
++    button('Save as new', () => create(nameInput.value, current())),
++    button('Update', needMine((p) => { store(profiles().map((x) => (x.name === p.name ? { name: p.name, settings: current() } : x))); say(`Updated ${p.name}.`) })),
++    button('Rename', needMine((p) => {
++      const others = profiles().filter((x) => x.name !== p.name)
++      const name = uniqueName(others, nameInput.value)
++      chosen = `mine:${name}`
++      store(profiles().map((x) => (x.name === p.name ? { ...x, name } : x)))
++    })),
++    button('Duplicate', needMine((p) => create(`${p.name} copy`, p.settings))),
++    button('Delete', needMine((p) => { removed = p; restore.hidden = false; chosen = ''; store(profiles().filter((x) => x.name !== p.name)) })),
++    restore,
++    button('Export', () => download('stylus-profiles.json', profiles().length ? profiles() : [{ name: 'Current settings', settings: current() }])),
++    button('Import', () => file.click()), file))
++  syncers.push(() => {
++    const list = profiles()
++    const options = [el('option', { value: '' }, 'Unsaved settings'),
++      ...list.map((p) => el('option', { value: `mine:${p.name}` }, p.name)),
++      ...STARTERS.map((p) => el('option', { value: `starter:${p.name}` }, `Starter: ${p.name}`))]
++    picker.replaceChildren(...options)
++    const source = chosen.startsWith('mine:') ? list.find((p) => `mine:${p.name}` === chosen) : STARTERS.find((p) => `starter:${p.name}` === chosen)
++    const match = source && sameSettings(source.settings, config) ? chosen : list.find((p) => sameSettings(p.settings, config))
++    picker.value = typeof match === 'string' ? match : match ? `mine:${match.name}` : ''
++  })
++
++  // ---- frame
++  const dot = el('span', { class: 'dot' })
++  const pill = el('span', { 'data-test': 'status' }, 'Pencil not detected')
++  const undoButton = button('Undo', doUndo)
++  syncers.push(() => { undoButton.disabled = !undo.length })
++  const liveBox = el('input', { type: 'checkbox', class: 'switch', id: 'sx-live', checked: '', onchange: () => { liveApply = liveBox.checked; if (liveApply && dirty) apply() } })
++  const content = el('div', {})
++  const tabs = Object.entries(sections).map(([id, [title, icon]]) => el('button', { type: 'button', role: 'tab', 'data-tab': id, onclick: () => show(id) }, el('span', { 'aria-hidden': 'true' }, icon), title))
++  const panels = Object.fromEntries(Object.entries(sections).map(([id, [title, , cards]]) => [id, el('div', { role: 'tabpanel', 'aria-label': title, 'data-panel': id }, ...cards)]))
++  content.append(...Object.values(panels))
++  function show(id) {
++    section = id
++    tabs.forEach((t) => t.setAttribute('aria-selected', String(t.getAttribute('data-tab') === id)))
++    for (const [key, panel] of Object.entries(panels)) panel.hidden = key !== id
++    updaters[id]?.()
++  }
++  root.replaceChildren(el('style', {}, CSS), el('div', { class: 'sx' },
++    el('div', { class: 'top' }, el('span', { class: 'pill' }, dot, pill), picker, undoButton,
++      el('span', { class: 'pill' }, el('label', { for: 'sx-live' }, 'Apply changes live'), liveBox), button('Apply now', () => apply(), 'main'), toast),
++    manage, el('nav', { role: 'tablist', 'aria-label': 'Stylus sections' }, ...tabs), content))
++
++  // Telemetry is pulled by the page, so a closed or hidden page costs the input path nothing extra
 +  async function poll() {
-+    try {
-+      const r = await fetchFn('./api/stylus', { credentials: 'include' })
-+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-+      live = await r.json()
-+      show()
-+      drawLive()
-+    } catch (e) {
-+      live = null
-+      drawLive()
-+      stats.pen.textContent = `Unknown: Apollo not reachable (${e.message})`
++    if (!document.hidden) {
++      try {
++        const r = await fetchFn(`./api/stylus?after=${lastSeq}`, { credentials: 'include' })
++        if (!r.ok) throw new Error(`HTTP ${r.status}`)
++        live = await r.json()
++        const fresh = (live.samples || []).map(([seq, stroke, t, raw, input, out, tilt]) => ({ seq, stroke, t, raw, in: input, out, tilt }))
++        if (fresh.length) {
++          lastSeq = fresh[fresh.length - 1].seq
++          samples = [...samples, ...fresh].slice(-1500)
++        } else if (live.events === 0) {
++          lastSeq = 0
++          samples = []
++        }
++      } catch (e) {
++        live = null
++      }
++      const active = live?.events > 0 && live.age_ms < 2000
++      dot.classList.toggle('on', active)
++      setText(pill, !live ? 'Apollo not reachable' : !live.events ? 'Pencil not detected' : active ? 'Pencil active' : 'Pencil idle')
++      updaters[section]?.()
 +    }
 +    if (!stopped) timer = setTimeout(poll, pollMs)
 +  }
 +
-+  const canvas = el('canvas', { width: 600, height: 220, class: 'border rounded w-100', 'data-test': 'canvas', style: 'touch-action:none;background:var(--bs-body-bg,#fff)' })
-+  const local = el('div', { class: 'form-text', 'data-test': 'local' }, 'Draw here to see what this browser receives.')
-+  let prev = null
-+  const stroke = (e) => {
-+    const r = canvas.getBoundingClientRect()
-+    const at = [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height]
-+    if (prev && e.buttons) {
-+      const g = canvas.getContext('2d')
-+      g.strokeStyle = getComputedStyle(canvas).color
-+      g.lineCap = 'round'
-+      g.lineWidth = e.pointerType === 'pen' ? 0.5 + e.pressure * 24 : 2
-+      g.beginPath()
-+      g.moveTo(...prev)
-+      g.lineTo(...at)
-+      g.stroke()
-+    }
-+    prev = at
-+    local.textContent = e.pointerType === 'pen'
-+      ? `This browser sees a pen: pressure ${pct(e.pressure)}, tilt ${e.tiltX}° / ${e.tiltY}°`
-+      : `This browser sees a ${e.pointerType}, not a pen. Its pressure value is not real stylus data.`
-+  }
-+  canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); prev = null; stroke(e) })
-+  canvas.addEventListener('pointermove', stroke)
-+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) canvas.addEventListener(type, () => { prev = null })
-+
-+  const warnings = []
-+  if (config.native_pen_touch === 'disabled') warnings.push('Native Pen/Touch Support is disabled on the Input tab, so no pen events will arrive.')
-+  if (config.mouse === 'disabled') warnings.push('Mouse input is disabled on the Input tab, which also blocks pen input in Apollo.')
-+
-+  root.replaceChildren(
-+    ...warnings.map((w) => el('div', { class: 'alert alert-warning' }, w)),
-+    el('div', { class: 'form-check mb-3' }, enabled, el('label', { class: 'form-check-label', for: 'stylus_pressure_enabled' }, 'Enable pressure processing (off passes pressure through unchanged)')),
-+    el('div', { class: 'row' },
-+      el('div', { class: 'col-lg-6' },
-+        el('label', { class: 'form-label', for: 'stylus_preset' }, 'Preset'), preset,
-+        graph,
-+        el('div', { class: 'form-text mb-2' }, 'Drag a point to move it. Double-click empty space to add one, or a point to remove it.'),
-+        button('Add point', () => {
-+          const list = [0, ...points().map((p) => p[0]), 1]
-+          let best = 0
-+          for (let i = 1; i + 1 < list.length; i++) if (list[i + 1] - list[i] > list[best + 1] - list[best]) best = i
-+          const x = (list[best] + list[best + 1]) / 2
-+          addPoint(toPlot([x, evalCurve(makeCurve(config.stylus_preset, config.stylus_curve), x)]))
-+        }),
-+        button('Remove selected point', () => removePoint(selected))),
-+      el('div', { class: 'col-lg-6' }, ...sliders, ...toggles)),
-+    el('div', { class: 'mt-2' },
-+      button('Apply now (no restart)', () => apply(), 'btn-primary'),
-+      button('Revert to saved', revert),
-+      button('Restore defaults', () => { Object.assign(config, DEFAULTS); selected = -1; refresh(); say('Defaults restored. Apply or Save to use them.') })),
-+    message,
-+    el('h5', { class: 'mt-4' }, 'Live pressure test'),
-+    el('div', { class: 'form-text mb-2' }, 'The table shows pen samples Apollo received from your streaming client. Changes affect it after "Apply now". To test end to end, open this page on the PC through Moonlight and draw below.'),
-+    el('div', { class: 'row' },
-+      el('div', { class: 'col-lg-5' }, el('table', { class: 'table table-sm' }, el('tbody', {}, ...rows)),
-+        button('Reset readings', () => apply({ reset_telemetry: true }))),
-+      el('div', { class: 'col-lg-7' }, canvas, local,
-+        button('Clear drawing', () => canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height)))),
-+  )
-+  refresh()
++  syncers.forEach((f) => f())
++  show('overview')
 +  poll()
-+
-+  return () => { stopped = true; clearTimeout(timer) }
++  return () => { stopped = true; clearTimeout(timer); clearTimeout(applyTimer) }
 +}
+diff --git a/tests/stylus/model.mjs b/tests/stylus/model.mjs
+new file mode 100644
+index 00000000..2c2a3400
+--- /dev/null
++++ b/tests/stylus/model.mjs
+@@ -0,0 +1,25 @@
++import assert from 'node:assert/strict'
++import { DEFAULTS, clean, parseProfiles, encodeProfiles, uniqueName, sameSettings, strokeStats, recommend, STARTERS } from '../../src_assets/common/assets/web/stylus/model.js'
++import { makeCurve, shape } from '../../src_assets/common/assets/web/stylus/stylusCurve.js'
++
++const list = [{ name: 'Ink #1 = "fine" [a]', settings: clean({ stylus_preset: 'custom', stylus_curve: '0.3:0.6' }) }]
++const stored = encodeProfiles(list)
++assert(!/[#=\[\]\n ]/.test(stored), 'safe for sunshine.conf')
++assert.deepEqual(parseProfiles(stored), list)
++for (const bad of ['', 'garbage', '%', '{}', '[1,null,{"name":""}]', '%5B%7B%22name%22%3A1%7D%5D']) assert.deepEqual(parseProfiles(bad), [])
++assert.equal(parseProfiles('[{"name":"x","settings":{"stylus_dead_zone":"abc","evil":1}}]')[0].settings.stylus_dead_zone, 0)
++assert.equal(uniqueName([{ name: 'A' }, { name: 'A 2' }], 'A'), 'A 3')
++assert(sameSettings({ ...DEFAULTS, stylus_dead_zone: '0' }, DEFAULTS))
++assert.equal(strokeStats([]), null)
++assert.equal(strokeStats([{ out: 0.5, tilt: -1, t: 0 }, { out: 0.5, tilt: -1, t: 500 }]).sd, 0)
++const light = Array(100).fill(0.04)
++const firm = Array(100).fill(0.55)
++const r = recommend(light, firm)
++assert(r.ok)
++assert.equal(r.settings.stylus_full_pressure_at, 56)
++assert(shape(r.settings, makeCurve(r.settings.stylus_preset, ''), 0.04) >= 0.1, 'light stroke stays visible')
++assert.equal(shape(r.settings, makeCurve(r.settings.stylus_preset, ''), 0.56), 1)
++assert(!recommend(firm, light).ok)
++assert(!recommend([], []).ok)
++assert.equal(STARTERS.length, 4)
++console.log('model checks passed')
 diff --git a/tests/stylus/parity.mjs b/tests/stylus/parity.mjs
 new file mode 100644
-index 00000000..5ccd4ef4
+index 00000000..7253c0c8
 --- /dev/null
 +++ b/tests/stylus/parity.mjs
 @@ -0,0 +1,19 @@
@@ -1305,19 +2038,19 @@ index 00000000..5ccd4ef4
 +const curves = [['linear', ''], ['soft', ''], ['very_soft', ''], ['firm', ''], ['precision', ''],
 +  ['custom', '0.3:0.6,0.7:0.8'], ['custom', '0.5:0.9,0.6:0.1'], ['custom', '0.2:0,0.4:0,0.6:1']]
 +const sets = [[0, 0, 100, 0, 100], [40, 0, 100, 0, 100], [-70, 15, 85, 5, 60], [0, 90, 20, 50, 10]]
-+for (const [preset, points] of curves) {
++for (const interpolation of ['smooth', 'linear']) for (const [preset, points] of curves) {
 +  for (const [sens, lo, hi, dead, full] of sets) {
-+    const host = execFileSync(process.argv[2], [preset, points, sens, lo, hi, dead, full].map(String)).toString().trim().split('\n').map(Number)
++    const host = execFileSync(process.argv[2], [preset, points, sens, lo, hi, dead, full, interpolation].map(String)).toString().trim().split('\n').map(Number)
 +    const s = { stylus_sensitivity: sens, stylus_min_pressure: lo, stylus_max_pressure: hi, stylus_dead_zone: dead, stylus_full_pressure_at: full }
-+    const curve = makeCurve(preset, points)
++    const curve = makeCurve(preset, points, interpolation)
 +    host.forEach((v, i) => { worst = Math.max(worst, Math.abs(v - shape(s, curve, i / 1000))); count++ })
 +  }
 +}
 +console.log(`${count} samples, worst difference ${worst.toExponential(2)}`)
-+process.exit(count === 32032 && worst < 1 / 1024 ? 0 : 1)
++process.exit(count === 64064 && worst < 1 / 1024 ? 0 : 1)
 diff --git a/tests/stylus/parity_main.cxx b/tests/stylus/parity_main.cxx
 new file mode 100644
-index 00000000..c295df03
+index 00000000..67d877e3
 --- /dev/null
 +++ b/tests/stylus/parity_main.cxx
 @@ -0,0 +1,17 @@
@@ -1326,24 +2059,24 @@ index 00000000..c295df03
 +#include <cstdio>
 +#include <cstdlib>
 +
-+int main(int, char **argv) {
++int main(int argc, char **argv) {
 +  stylus::settings_t s;
 +  s.sensitivity = std::atoi(argv[3]);
 +  s.min_pressure = std::atoi(argv[4]);
 +  s.max_pressure = std::atoi(argv[5]);
 +  s.dead_zone = std::atoi(argv[6]);
 +  s.full_pressure_at = std::atoi(argv[7]);
-+  auto c = stylus::make_curve(argv[1], argv[2]);
++  auto c = stylus::make_curve(argv[1], argv[2], argc > 8 ? argv[8] : "smooth");
 +  for (int i = 0; i <= 1000; ++i) {
 +    std::printf("%.9f\n", stylus::shape(s, c, i / 1000.0f));
 +  }
 +}
 diff --git a/tests/unit/test_stylus.cpp b/tests/unit/test_stylus.cpp
 new file mode 100644
-index 00000000..99c07e94
+index 00000000..7071b2e7
 --- /dev/null
 +++ b/tests/unit/test_stylus.cpp
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,213 @@
 +/**
 + * @file tests/unit/test_stylus.cpp
 + * @brief Test src/stylus.*
@@ -1515,4 +2248,45 @@ index 00000000..99c07e94
 +  process(f, phase_e::end, 0, -1);
 +  EXPECT_EQ(telemetry().out, 0.0f);
 +  EXPECT_FALSE(telemetry().contact);
++}
++
++TEST(StylusCurve, LinearSegmentsOption) {
++  auto c = make_curve("custom", "0.5:0.8", "linear");
++  EXPECT_NEAR(c.eval(0.25f), 0.4f, 1e-6f);
++  EXPECT_NEAR(c.eval(0.75f), 0.9f, 1e-6f);
++}
++
++TEST(StylusProcess, AdaptiveSmoothingPassesFastChanges) {
++  auto s = on();
++  s.smoothing = 80;
++  s.adaptive_smoothing = true;
++  configure(s);
++  filter_t f;
++  process(f, phase_e::down, 0.2f, -1);
++  EXPECT_FLOAT_EQ(process(f, phase_e::move, 0.9f, -1).pressure, 0.9f);
++  float small = process(f, phase_e::move, 0.92f, -1).pressure;
++  EXPECT_GT(small, 0.9f);
++  EXPECT_LT(small, 0.92f);
++}
++
++TEST(StylusProcess, HistoryWrapsAndFilters) {
++  configure(on());
++  reset_telemetry();
++  filter_t f;
++  process(f, phase_e::down, 0.5f, -1);
++  for (int i = 0; i < 1000; ++i) {
++    process(f, phase_e::move, 0.5f, -1);
++  }
++  auto all = telemetry();
++  ASSERT_EQ(all.samples.size(), HISTORY);
++  EXPECT_EQ(all.samples.back().seq, 1001u);
++  EXPECT_EQ(all.samples.front().seq, 1001u - HISTORY + 1);
++  EXPECT_EQ(telemetry(1000).samples.size(), 1u);
++  EXPECT_TRUE(telemetry(5000).samples.empty());
++  note_touch(true);
++  note_touch(false);
++  EXPECT_EQ(telemetry().touches, 2u);
++  EXPECT_EQ(telemetry().touches_during_pen, 1u);
++  reset_telemetry();
++  EXPECT_TRUE(telemetry().samples.empty());
 +}
