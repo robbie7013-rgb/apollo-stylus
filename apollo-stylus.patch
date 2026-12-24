@@ -451,7 +451,7 @@ index 2073d593..cde980b5 100644
  
    class deinit_t {
 diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
-index 9d182c7f..db8bfa87 100644
+index 9d182c7f..f1c5dab2 100644
 --- a/src/platform/windows/input.cpp
 +++ b/src/platform/windows/input.cpp
 @@ -8,6 +8,7 @@
@@ -473,7 +473,28 @@ index 9d182c7f..db8bfa87 100644
  WINUSERAPI HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE pointerType, ULONG maxCount, POINTER_FEEDBACK_MODE mode);
  WINUSERAPI BOOL WINAPI InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE device, CONST POINTER_TYPE_INFO *pointerInfo, UINT32 count);
  WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE device);
-@@ -1096,11 +1100,16 @@ namespace platf {
+@@ -839,6 +843,9 @@ namespace platf {
+   // the injected input periodically.
+   constexpr auto ISPI_REPEAT_INTERVAL = 50ms;
+ 
++  // Time for the application to handle the hover before the press arrives
++  constexpr auto HOVER_BEFORE_PRESS = 10ms;
++
+   /**
+    * @brief Repeats the current touch state to avoid the interactions timing out.
+    * @param raw The raw client-specific input context.
+@@ -1070,6 +1077,10 @@ namespace platf {
+     penInfo.pointerInfo.pointerType = PT_PEN;
+     penInfo.pointerInfo.pointerId = 0;
+ 
++    // Pens without hover (most iPads) press down without having been in range first
++    const bool arrives_pressing = pen.eventType == LI_TOUCH_EVENT_DOWN &&
++                                  !(penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INRANGE);
++
+     // Populate shared pointer info fields
+     populate_common_pointer_info(penInfo.pointerInfo, touch_port, pen.eventType, pen.x, pen.y);
+ 
+@@ -1096,11 +1107,16 @@ namespace platf {
      penInfo.penMask = PEN_MASK_NONE;
  
      // Windows doesn't support hover distance, so only pass pressure/distance when the pointer is in contact
@@ -492,6 +513,28 @@ index 9d182c7f..db8bfa87 100644
      } else {
        // The default pen pressure is 0
        penInfo.pressure = 0;
+@@ -1129,6 +1145,21 @@ namespace platf {
+       penInfo.tiltY = 0;
+     }
+ 
++    // Some applications (Photoshop, after a tap on its toolbar) ignore a press from a pen they
++    // haven't seen arrive, so report a hover at the same spot first
++    if (arrives_pressing) {
++      auto hover = raw->penInfo;
++      hover.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
++      hover.penInfo.penMask &= ~PEN_MASK_PRESSURE;
++      hover.penInfo.pressure = 0;
++      if (inject_synthetic_pointer_input(raw->global, raw->pen, &hover, 1)) {
++        std::this_thread::sleep_for(HOVER_BEFORE_PRESS);
++      } else {
++        auto err = GetLastError();
++        BOOST_LOG(warning) << "Failed to inject pen hover: "sv << err;
++      }
++    }
++
+     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
+       auto err = GetLastError();
+       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
 diff --git a/src/stylus.cpp b/src/stylus.cpp
 new file mode 100644
 index 00000000..f2418f9b
